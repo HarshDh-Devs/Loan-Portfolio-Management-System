@@ -7,6 +7,11 @@
 import { cycleValue, getUpcomingDueCycleKey, normalizeMonthKey } from './cardDue'
 
 const num = (v) => Number(v) || 0
+const paise = (value) => {
+  const amount = Math.round(Number(value ?? 0) * 100)
+  if (!Number.isSafeInteger(amount)) throw new Error('This item has an invalid payment amount')
+  return amount
+}
 
 /**
  * Which billing cycle a card's bill belongs to after an edit.
@@ -38,22 +43,38 @@ export function toggleSettledUpdates(item, type, billOverride) {
 
   if (!item.paid) {
     const hasOverride = billOverride !== undefined && billOverride !== null
-    const bill = hasOverride ? num(billOverride) : num(item[amountField])
+    const billAmount = hasOverride ? billOverride : item[amountField]
+    if (!isCard) {
+      const totalBefore = item.total_paid ?? 0
+      const amountPaid = paise(billAmount)
+      const total = paise(totalBefore) + amountPaid
+      if (!Number.isSafeInteger(total)) throw new Error('This item has an invalid payment total')
+      const totalAfter = total / 100
+      return {
+        paid: true,
+        total_paid: totalAfter,
+        settle_undo: { amount: amountPaid / 100, total_before: totalBefore, total_after: totalAfter },
+      }
+    }
+
+    const bill = num(billAmount)
     const now = new Date().toISOString()
     const paymentId = crypto.randomUUID()
 
-    const prevCycle = isCard
-      ? (hasOverride ? billCycleFor({ ...item, bill_amount: bill }) : (item.bill_cycle ?? null))
-      : null
+    const prevCycle = hasOverride ? billCycleFor({ ...item, bill_amount: bill }) : (item.bill_cycle ?? null)
 
     const updates = {
       paid: true,
       total_paid: num(item.total_paid) + bill,
+      last_paid_amount: bill,
+      last_paid_at: now,
+      bill_amount: 0,
+      settled_cycle: prevCycle || getUpcomingDueCycleKey(item.due_date),
       settle_undo: {
-        payment_id: isCard && bill > 0 ? paymentId : null,
+        payment_id: bill > 0 ? paymentId : null,
         amount: bill,
         prev: {
-          [amountField]: bill,
+          bill_amount: bill,
           last_paid_amount: item.last_paid_amount ?? null,
           last_paid_at: item.last_paid_at ?? null,
           bill_cycle: prevCycle,
@@ -62,16 +83,8 @@ export function toggleSettledUpdates(item, type, billOverride) {
       },
     }
 
-    if (isCard) {
-      updates.last_paid_amount = bill
-      updates.last_paid_at = now
-      if (bill > 0) {
-        updates.payment_history = [...(item.payment_history || []), { id: paymentId, amount: bill, paid_at: now }]
-      }
-      updates.bill_amount = 0
-      updates.settled_cycle = prevCycle || getUpcomingDueCycleKey(item.due_date)
-    } else {
-      updates.amount = 0
+    if (bill > 0) {
+      updates.payment_history = [...(item.payment_history || []), { id: paymentId, amount: bill, paid_at: now }]
     }
     return updates
   }
@@ -86,15 +99,23 @@ export function toggleSettledUpdates(item, type, billOverride) {
   const updates = {
     paid: false,
     settle_undo: null,
-    [amountField]: undo.prev?.[amountField] ?? 0,
     total_paid: Math.max(0, num(item.total_paid) - num(undo.amount)),
   }
   if (isCard) {
+    updates.bill_amount = undo.prev?.bill_amount ?? 0
     updates.payment_history = (item.payment_history || []).filter(p => !undo.payment_id || p.id !== undo.payment_id)
     updates.last_paid_amount = undo.prev?.last_paid_amount ?? null
     updates.last_paid_at = undo.prev?.last_paid_at ?? null
     updates.bill_cycle = undo.prev?.bill_cycle ?? item.bill_cycle ?? null
     updates.settled_cycle = undo.prev?.settled_cycle ?? null
+  } else {
+    updates.total_paid = undo.total_before != null && undo.total_after === item.total_paid
+      ? undo.total_before
+      : Math.max(0, paise(item.total_paid) - paise(undo.amount)) / 100
+    if (!num(item.amount) && undo.prev?.amount != null) {
+      // Older settlements cleared the amount and kept it only in the undo record.
+      updates.amount = undo.prev.amount
+    }
   }
   return updates
 }
