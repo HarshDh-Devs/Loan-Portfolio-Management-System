@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   DndContext,
@@ -16,7 +16,7 @@ import {
 } from '@dnd-kit/sortable'
 import { CSS } from '@dnd-kit/utilities'
 import { restrictToVerticalAxis } from '@dnd-kit/modifiers'
-import { getActiveLoans } from '../data/hybridStorage'
+import { getActiveLoans, saveLoanPaymentStatus } from '../data/hybridStorage'
 import { getCurrentLoanState } from '../math/engine'
 import {
   loadAllFinanceData, refreshFinanceData, onFinanceDataChanged, saveSettings, updateItemWith,
@@ -38,7 +38,6 @@ import {
   getFeeWaiverInfo,
   getUpcomingDueDate,
   monthKey,
-  normalizeMonthKey,
 } from '../utils/cardDue'
 import { getCardBank, BANK_LIST } from '../utils/bankBrands'
 import CustomTrackers from '../components/CustomTrackers'
@@ -55,33 +54,20 @@ function readDashboardDark() {
   }
 }
 
+const toPaise = (amount) => Math.round((Number(amount) || 0) * 100)
+const formatSummaryAmount = (paise) => formatINR(paise / 100, paise % 100 ? 2 : 0)
+
 const COLLECTION = { card: 'cards', subscription: 'subscriptions', expense: 'expenses' }
 
 /**
  * Start-of-session upkeep, applied to the latest saved data. Idempotent:
  * running it twice (or on two devices) changes nothing the second time.
- *  - Monthly rollover: subscriptions/expenses add their amount to total paid
- *    once per calendar month.
  *  - Backfill: a card's "last paid" record is added to its payment history.
  *  - Every card gets a sort order.
  * Returns true if anything changed.
  */
-function applyMaintenance(d, now = new Date()) {
+function applyMaintenance(d) {
   let changed = false
-  const currentMonth = monthKey(now)
-  const settings = d.settings || {}
-  const lastReset = normalizeMonthKey(settings.last_reset_month)
-
-  if (lastReset && lastReset !== currentMonth) {
-    const rollover = item => ({ ...item, total_paid: (Number(item.total_paid) || 0) + (Number(item.amount) || 0) })
-    d.subscriptions = (d.subscriptions || []).map(rollover)
-    d.expenses = (d.expenses || []).map(rollover)
-    changed = true
-  }
-  if (lastReset !== currentMonth) {
-    d.settings = { ...settings, last_reset_month: currentMonth }
-    changed = true
-  }
 
   d.cards = (d.cards || []).map(card => {
     if (card.last_paid_amount > 0 && card.last_paid_at) {
@@ -120,6 +106,8 @@ export default function Dashboard({ session }) {
   const [expenses, setExpenses] = useState([])
   const [trackers, setTrackers] = useState([])
   const [loans, setLoans] = useState([])
+  const [legacyPaidLoanIds, setLegacyPaidLoanIds] = useState(() => new Set())
+  const loanRefreshVersion = useRef(0)
   const [loanSort, setLoanSort] = useState('none')
   const [cardSort, setCardSort] = useState('none')
   const [subscriptionSort, setSubscriptionSort] = useState('none')
@@ -131,7 +119,8 @@ export default function Dashboard({ session }) {
 
   // Credit Card Utilization aggregate
   const totalCreditLimit = cards.reduce((sum, c) => sum + (Number(c.credit_limit) || 0), 0)
-  const totalCreditUsed = cards.reduce((sum, c) => sum + (c.paid ? 0 : (c.bill_amount || 0)), 0)
+  const creditCardBillsPaise = cards.reduce((sum, c) => sum + (c.paid ? 0 : toPaise(c.bill_amount)), 0)
+  const totalCreditUsed = creditCardBillsPaise / 100
   const totalUtilization = totalCreditLimit > 0 ? Math.min(100, Math.round((totalCreditUsed / totalCreditLimit) * 100)) : null
   const [darkMode, setDarkMode] = useState(readDashboardDark)
 
@@ -158,6 +147,7 @@ export default function Dashboard({ session }) {
     setExpenses(d.expenses || [])
     setTrackers(d.custom_trackers || [])
     setBalance(d.settings?.available_balance || 0)
+    setLegacyPaidLoanIds(new Set(d.settings?.paid_loan_ids || []))
   }
 
   useEffect(() => {
@@ -168,7 +158,7 @@ export default function Dashboard({ session }) {
           getActiveLoans(session)
         ])
 
-        // Monthly rollover + data repairs run inside the storage layer against the
+        // Data repairs run inside the storage layer against the
         // latest saved data, and are idempotent (safe if two devices open at once).
         let finData = loaded
         if (applyMaintenance(structuredClone(loaded))) {
@@ -192,32 +182,34 @@ export default function Dashboard({ session }) {
     const refresh = () => {
       if (document.visibilityState === 'visible') {
         refreshFinanceData(session).catch(err => console.warn('Refresh failed:', err))
+        const version = ++loanRefreshVersion.current
+        getActiveLoans(session).then(saved => {
+          if (version === loanRefreshVersion.current) setLoans(saved)
+        }).catch(err => console.warn('Loan refresh failed:', err))
       }
     }
     document.addEventListener('visibilitychange', refresh)
     window.addEventListener('focus', refresh)
     return () => {
+      loanRefreshVersion.current++
       unsubscribe()
       document.removeEventListener('visibilitychange', refresh)
       window.removeEventListener('focus', refresh)
     }
   }, [session])
 
-  const totalBills = [
-    ...cards.filter(c => !c.paid).map(c => c.bill_amount || 0),
-    ...subscriptions.filter(s => !s.paid).map(s => s.amount || 0),
-    ...expenses.filter(e => !e.paid).map(e => e.amount || 0),
-    ...loans.filter(l => l.type !== 'Credit Card').map(l => l.emiAmount || 0) // CC loans are excluded as they are part of the CC statement
-  ].reduce((a, b) => a + b, 0)
+  const isLoanPaid = (loan) => loan.dashboard_emi_paid ?? legacyPaidLoanIds.has(loan.id)
 
-  const creditCardBills = cards.filter(c => !c.paid).reduce((acc, c) => acc + (c.bill_amount || 0), 0)
-  const loanEmis = loans.filter(l => l.type !== 'Credit Card').reduce((acc, l) => acc + (l.emiAmount || 0), 0)
-  const otherExpenses = [
-    ...subscriptions.filter(s => !s.paid).map(s => s.amount || 0),
-    ...expenses.filter(e => !e.paid).map(e => e.amount || 0)
-  ].reduce((a, b) => a + b, 0)
-
-  const difference = balance - totalBills
+  // Credit card EMIs are already included in their card statements.
+  const loanEmisPaise = loans
+    .filter(loan => loan.type !== 'Credit Card' && !isLoanPaid(loan))
+    .reduce((sum, loan) => sum + toPaise(loan.emiAmount), 0)
+  const otherExpensesPaise = [...subscriptions, ...expenses]
+    .filter(item => !item.paid)
+    .reduce((sum, item) => sum + toPaise(item.amount), 0)
+  const totalBillsPaise = creditCardBillsPaise + loanEmisPaise + otherExpensesPaise
+  const balancePaise = toPaise(balance)
+  const differencePaise = balancePaise - totalBillsPaise
 
   const sortedCards = useMemo(() => {
     return [...cards].sort((a, b) => {
@@ -296,7 +288,16 @@ export default function Dashboard({ session }) {
 
   // `billOverride`: a bill typed on screen but not yet saved, paid as-is.
   const togglePaid = (type, item, billOverride) =>
-    saveItem(type, item.id, (current) => toggleSettledUpdates(current, type, billOverride))
+    saveItem(type, item.id, (current) => {
+      if (Boolean(current.paid) !== Boolean(item.paid)) return null
+      return toggleSettledUpdates(current, type, billOverride)
+    })
+
+  const setLoanPaid = (id, paid) => guardedSave(async () => {
+    const saved = await saveLoanPaymentStatus(session, id, paid)
+    loanRefreshVersion.current++
+    setLoans(current => saved ? current.map(loan => loan.id === id ? saved : loan) : current.filter(loan => loan.id !== id))
+  })
 
   const handleDeletePayment = async (cardId, payment) => {
     if (!window.confirm(`Delete this payment of ₹${(payment.amount || 0).toLocaleString('en-IN')}?`)) return
@@ -390,7 +391,7 @@ export default function Dashboard({ session }) {
               <p className="text-[9px] invisible leading-none mt-1">(alignment)</p>
             </div>
             <div className="flex items-center gap-3 mt-1">
-              <span className="text-xl font-semibold text-gray-900 leading-none">{formatINR(balance)}</span>
+              <span className="text-xl font-semibold text-gray-900 leading-none">{formatSummaryAmount(balancePaise)}</span>
               <button
                 onClick={() => {
                   setBalanceInput(balance.toString())
@@ -427,7 +428,7 @@ export default function Dashboard({ session }) {
               <p className="text-xs text-gray-400 uppercase tracking-wide leading-none">Total Bills</p>
               <p className="text-[9px] invisible leading-none mt-1">(alignment)</p>
             </div>
-            <span className="text-xl font-semibold text-gray-900 mt-1 leading-none">{formatINR(totalBills)}</span>
+            <span className="text-xl font-semibold text-gray-900 mt-1 leading-none">{formatSummaryAmount(totalBillsPaise)}</span>
           </div>
 
           {/* Main: Net Balance */}
@@ -437,11 +438,11 @@ export default function Dashboard({ session }) {
               <p className="text-[9px] invisible leading-none mt-1">(alignment)</p>
             </div>
             <div className="flex items-baseline gap-2 mt-1">
-              <span className={`text-xl font-semibold leading-none ${difference >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
-                {formatINR(Math.abs(difference))}
+              <span className={`text-xl font-semibold leading-none ${differencePaise >= 0 ? 'text-emerald-600' : 'text-rose-600'}`}>
+                {formatSummaryAmount(Math.abs(differencePaise))}
               </span>
-              <span className={`text-[10px] font-bold uppercase tracking-widest leading-none ${difference >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
-                {difference >= 0 ? 'Surplus' : 'Deficit'}
+              <span className={`text-[10px] font-bold uppercase tracking-widest leading-none ${differencePaise >= 0 ? 'text-emerald-500' : 'text-rose-500'}`}>
+                {differencePaise >= 0 ? 'Surplus' : 'Deficit'}
               </span>
             </div>
           </div>
@@ -452,7 +453,7 @@ export default function Dashboard({ session }) {
               <p className="text-xs text-gray-400 uppercase tracking-wide leading-none">Credit Card Bills</p>
               <p className="text-[9px] invisible leading-none mt-1">(alignment)</p>
             </div>
-            <span className="text-xl font-semibold text-gray-900 mt-1 leading-none">{formatINR(creditCardBills)}</span>
+            <span className="text-xl font-semibold text-gray-900 mt-1 leading-none">{formatSummaryAmount(creditCardBillsPaise)}</span>
           </div>
 
           {/* Breakdown: Bank Loan EMIs */}
@@ -461,7 +462,7 @@ export default function Dashboard({ session }) {
               <p className="text-xs text-gray-400 uppercase tracking-wide leading-none">Bank Loan EMIs</p>
               <p className="text-[9px] text-gray-400 lowercase leading-none mt-1">(Excluding CC EMIs)</p>
             </div>
-            <span className="text-xl font-semibold text-gray-900 mt-1 leading-none">{formatINR(loanEmis)}</span>
+            <span className="text-xl font-semibold text-gray-900 mt-1 leading-none">{formatSummaryAmount(loanEmisPaise)}</span>
           </div>
 
           {/* Breakdown: Subscriptions & Misc */}
@@ -470,7 +471,7 @@ export default function Dashboard({ session }) {
               <p className="text-xs text-gray-400 uppercase tracking-wide leading-none">Subs & Misc</p>
               <p className="text-[9px] invisible leading-none mt-1">(alignment)</p>
             </div>
-            <span className="text-xl font-semibold text-gray-900 mt-1 leading-none">{formatINR(otherExpenses)}</span>
+            <span className="text-xl font-semibold text-gray-900 mt-1 leading-none">{formatSummaryAmount(otherExpensesPaise)}</span>
           </div>
 
         </div>
@@ -634,6 +635,7 @@ export default function Dashboard({ session }) {
                 const nextEmi = state.nextEmiDate ? new Date(state.nextEmiDate) : null
                 const termPct = loan.tenureMonths ? Math.min(100, Math.round((state.emisPaid / loan.tenureMonths) * 100)) : 0
                 const isCcEmi = loan.type === 'Credit Card'
+                const isPaid = isLoanPaid(loan)
                 return (
                   <div key={loan.id} className={`bg-white border border-gray-200 rounded-xl py-3 pl-4 pr-4 sm:pl-5 sm:pr-5 flex flex-wrap lg:flex-nowrap items-center gap-3 lg:gap-6 transition-all ${ROW_GRID}`}>
                     {/* Empty handle slot so loan columns line up with the card list */}
@@ -684,7 +686,12 @@ export default function Dashboard({ session }) {
                       </span>
                     </Stat>
 
-                    <div className="flex-1 xl:flex-none flex items-center justify-end">
+                    <div className="flex-1 xl:flex-none flex items-center gap-2 justify-end">
+                      <PaymentButton
+                        paid={isPaid}
+                        onToggle={() => setLoanPaid(loan.id, !isPaid)}
+                        undoTitle="Undo: marks this EMI as unpaid"
+                      />
                       <button
                         onClick={() => navigate('/loans')}
                         className="h-8 px-3 inline-flex items-center gap-1 text-xs font-semibold text-slate-500 hover:text-indigo-600 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap"
@@ -738,7 +745,7 @@ export default function Dashboard({ session }) {
                   key={sub.id}
                   item={sub}
                   type="subscription"
-                  onTogglePaid={(bill) => togglePaid('subscription', sub, bill)}
+                  onTogglePaid={() => togglePaid('subscription', sub)}
                   onDelete={() => handleDelete('subscription', sub.id)}
                   onUpdateTotalPaid={(val, since) => updateTotalPaid('subscription', sub.id, val, since)}
                   onUpdateNotes={(val) => updateNotes('subscription', sub.id, val)}
@@ -784,7 +791,7 @@ export default function Dashboard({ session }) {
                   key={exp.id}
                   item={exp}
                   type="expense"
-                  onTogglePaid={(bill) => togglePaid('expense', exp, bill)}
+                  onTogglePaid={() => togglePaid('expense', exp)}
                   onDelete={() => handleDelete('expense', exp.id)}
                   onUpdateTotalPaid={(val, since) => updateTotalPaid('expense', exp.id, val, since)}
                   onUpdateNotes={(val) => updateNotes('expense', exp.id, val)}
@@ -1145,6 +1152,34 @@ function DueValue({ caption, tone }) {
   )
 }
 
+function PaymentButton({ paid, onToggle, undoTitle = 'Undo: restores the bill and removes this payment' }) {
+  const [saving, setSaving] = useState(false)
+
+  const handleClick = async () => {
+    setSaving(true)
+    try {
+      await onToggle()
+    } finally {
+      setSaving(false)
+    }
+  }
+
+  return (
+    <button
+      type="button"
+      onClick={handleClick}
+      disabled={saving}
+      title={paid ? undoTitle : undefined}
+      className={`h-8 px-3.5 text-xs font-semibold rounded-lg border whitespace-nowrap transition-all disabled:opacity-60 ${paid
+        ? 'bg-emerald-50 border-emerald-200 text-emerald-600 hover:bg-emerald-100'
+        : 'bg-white border-slate-200 text-slate-700 hover:border-indigo-500 hover:text-indigo-600 active:scale-95'
+        }`}
+    >
+      {paid ? 'Settled ✓' : 'Mark paid'}
+    </button>
+  )
+}
+
 function ItemCard({ item, type, onTogglePaid, onDelete, onUpdateBill, onUpdateTotalPaid, onUpdateNotes, onUpdateDueDate, onEdit, onDeletePayment, dragHandle, isOverlay }) {
   const [showDetails, setShowDetails] = useState(false)
   const [isEditingTotalPaid, setIsEditingTotalPaid] = useState(false)
@@ -1377,25 +1412,17 @@ function ItemCard({ item, type, onTogglePaid, onDelete, onUpdateBill, onUpdateTo
               </>
             )}
 
-            {type === 'card' && (
-              <button
-                onClick={() => {
-                  // A bill typed but not yet saved is paid as typed, not silently dropped.
-                  const typed = String(localAmount).trim()
-                  const pending = type === 'card' && !isPaid && typed !== '' && typed !== String(amount || '')
-                    ? (parseFloat(typed) || 0)
-                    : undefined
-                  onTogglePaid(pending)
-                }}
-                title={isPaid ? 'Undo: restores the bill and removes this payment' : undefined}
-                className={`h-8 px-3.5 text-xs font-semibold rounded-lg border whitespace-nowrap transition-all ${isPaid
-                  ? 'bg-emerald-50 border-emerald-200 text-emerald-600 hover:bg-emerald-100'
-                  : 'bg-white border-slate-200 text-slate-700 hover:border-indigo-500 hover:text-indigo-600 active:scale-95'
-                  }`}
-              >
-                {isPaid ? 'Settled ✓' : 'Mark paid'}
-              </button>
-            )}
+            <PaymentButton
+              paid={isPaid}
+              onToggle={() => {
+                // Use a card bill typed on screen even if it hasn't been saved yet.
+                const typed = String(localAmount).trim()
+                const pending = type === 'card' && !isPaid && typed !== '' && typed !== String(amount || '')
+                  ? (parseFloat(typed) || 0)
+                  : undefined
+                return onTogglePaid(pending)
+              }}
+            />
 
             <button
               onClick={onDelete}
