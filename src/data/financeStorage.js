@@ -14,40 +14,28 @@ function getDefaultData() {
   }
 }
 
-// ── Local Storage (offline fallback + cache sync) ────────────────────────────
+// ── Guest storage ─────────────────────────────────────────────────────────────
 
-function getLocalData() {
+function getLocalData({ strict = false } = {}) {
   try {
     const raw = localStorage.getItem(LOCAL_KEY)
-    return raw ? { ...getDefaultData(), ...JSON.parse(raw) } : getDefaultData()
-  } catch {
+    if (raw === null) return getDefaultData()
+    const saved = JSON.parse(raw)
+    if (!saved || typeof saved !== 'object' || Array.isArray(saved)) {
+      throw new Error('Saved finance data is invalid')
+    }
+    return { ...getDefaultData(), ...saved }
+  } catch (error) {
+    if (strict) throw error
     return getDefaultData()
-  }
-}
-
-function saveLocalData(data) {
-  try {
-    localStorage.setItem(LOCAL_KEY, JSON.stringify(data))
-  } catch {
-    // Ignore quota / private-mode errors (this is only a cache when signed in)
   }
 }
 
 // ── Write model ──────────────────────────────────────────────────────────────
 //
-// All finance data lives in ONE JSON blob per user. Every write goes through
-// `mutate()`, which guarantees:
-//
-//  1. Serialized: writes run one at a time, so two clicks can never interleave.
-//  2. Fresh base: each write re-reads the latest saved blob (Supabase row, or
-//     localStorage in guest mode) and applies ONLY its own change to it. A tab
-//     or device holding an old copy can therefore never overwrite changes made
-//     elsewhere; it only adds its own edit on top.
-//  3. All-or-nothing: the change is applied to a copy. The in-memory cache and
-//     localStorage are only updated after the save succeeds, so a failed save
-//     leaves no half-applied or "phantom" values behind.
-//  4. Revision counter (`_rev`): bumped on every save, so we can tell when data
-//     changed somewhere else and notify the UI to refresh.
+// Every mutation starts from saved data and updates the cache after commit.
+// Cloud updates retry if another writer advanced the row's revision. Guest
+// writes share a browser lock across tabs when the Web Locks API is available.
 
 let _cache = null          // Last known saved blob (read cache)
 let _rowId = null          // Supabase row ID of the user's blob
@@ -62,6 +50,7 @@ function serialized(asyncFn) {
 
 const clone = (obj) => JSON.parse(JSON.stringify(obj))
 const revOf = (d) => Number(d?._rev) || 0
+const MAX_SAVE_ATTEMPTS = 5
 
 // ── Change notifications (another tab/device changed the data) ───────────────
 
@@ -154,52 +143,75 @@ async function ensureLoaded(session) {
   if (_cache && _cachedUserId === userId) return _cache
   const fresh = await loadFresh(session)
   _cache = fresh
-  saveLocalData(_cache)
   return _cache
 }
 
-async function persist(session, finData) {
-  if (!session) {
-    // Guest mode: localStorage IS the database, so a failed write must fail loudly.
-    localStorage.setItem(LOCAL_KEY, JSON.stringify(finData))
-    return
-  }
+async function persistCloud(session, finData, base) {
   if (_rowId) {
-    const { error } = await supabase
+    const update = supabase
       .from('finance_data')
       .update({ data: finData })
       .eq('id', _rowId)
+      .eq('user_id', session.user.id)
+    const versioned = base._rev == null
+      ? update.is('data->>_rev', null)
+      : update.eq('data->>_rev', String(base._rev))
+    const { data, error } = await versioned.select('id')
     if (error) throw error
-  } else {
-    const { data: inserted, error } = await supabase
-      .from('finance_data')
-      .insert({ user_id: session.user.id, data: finData })
-      .select('id')
-    if (error) throw error
-    if (inserted?.length > 0) _rowId = inserted[0].id
+    return Boolean(data?.length)
   }
+
+  const { data: inserted, error } = await supabase
+    .from('finance_data')
+    .insert({ user_id: session.user.id, data: finData })
+    .select('id')
+  if (error?.code === '23505') return false
+  if (error) throw error
+  if (!inserted?.length) throw new Error('Could not verify the saved finance data')
+  _rowId = inserted[0].id
+  return true
 }
 
 /**
- * Apply `mutator(draft)` to the latest saved data and save it.
- * Resolves to (a copy of) whatever the mutator returns. Rejects if the save
- * fails, in which case nothing (cache, localStorage, cloud) has changed.
+ * Apply `mutator(draft)` to saved data. The mutator may run again on a fresh
+ * draft after a conflict, so its effects must stay inside the draft.
  */
-function mutate(session, mutator) {
-  return serialized(async () => {
-    const base = await loadFresh(session)
+function mutate(session, mutator, { existingOnly = false } = {}) {
+  const apply = (base) => {
     const draft = clone(base)
     const result = mutator(draft)
     draft._rev = revOf(base) + 1
     draft._saved_at = new Date().toISOString()
+    return { draft, result }
+  }
 
-    await persist(session, draft)
-
+  const commit = (base, draft, result) => {
     const changedElsewhere = Boolean(_cache) && revOf(base) !== revOf(_cache)
     _cache = draft
-    saveLocalData(draft)
     if (changedElsewhere) emitChanged(draft)
     return result === undefined || result === null ? result : clone(result)
+  }
+
+  return serialized(async () => {
+    if (!session) {
+      const saveGuest = () => {
+        if (_cachedUserId !== null) resetFinanceCache()
+        const base = repair(getLocalData({ strict: true }))
+        const { draft, result } = apply(base)
+        localStorage.setItem(LOCAL_KEY, JSON.stringify(draft))
+        return commit(base, draft, result)
+      }
+      const locks = globalThis.navigator?.locks
+      return locks ? locks.request(LOCAL_KEY, saveGuest) : saveGuest()
+    }
+
+    for (let attempt = 0; attempt < MAX_SAVE_ATTEMPTS; attempt++) {
+      const base = await loadFresh(session)
+      if (existingOnly && !_rowId) return null
+      const { draft, result } = apply(base)
+      if (await persistCloud(session, draft, base)) return commit(base, draft, result)
+    }
+    throw new Error('Finance data changed while saving. Please try again.')
   })
 }
 
@@ -225,7 +237,6 @@ export function refreshFinanceData(session) {
     const fresh = await loadFresh(session)
     const changed = !_cache || revOf(fresh) !== revOf(_cache)
     _cache = fresh
-    saveLocalData(fresh)
     if (changed) emitChanged(fresh)
     return snapshot(fresh)
   })
@@ -267,7 +278,7 @@ export function updateItemWith(session, collection, id, fn) {
     const next = { ...current, ...updates, id: current.id }
     d[collection] = list.map(x => (x.id === id ? next : x))
     return next
-  })
+  }, { existingOnly: true })
 }
 
 function updateItem(session, collection, id, updates) {
