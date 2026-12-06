@@ -1,11 +1,18 @@
 import { supabase } from '../lib/supabase'
 
 const LOCAL_KEY = 'lpms_loans'
+const REVISION_FIELD = '_portfolio_revision'
+const REVISION_PATH = `data->0->>${REVISION_FIELD}`
+const MAX_SAVE_ATTEMPTS = 5
 
-function getLocalLoans() {
+function getLocalLoans({ strict = false } = {}) {
   try {
     const raw = localStorage.getItem(LOCAL_KEY)
-    if (raw) return JSON.parse(raw)
+    if (raw !== null) {
+      const loans = JSON.parse(raw)
+      if (!Array.isArray(loans)) throw new Error('Saved loan data is invalid')
+      return loans
+    }
     const examples = [
       {
         id: 'example-1',
@@ -46,17 +53,17 @@ function getLocalLoans() {
     ]
     saveLocalLoans(examples)
     return examples
-  } catch { return [] }
+  } catch (error) {
+    if (strict) throw error
+    return []
+  }
 }
 
 function saveLocalLoans(loans) {
   localStorage.setItem(LOCAL_KEY, JSON.stringify(loans))
 }
 
-async function getCloudLoans() {
-  const { data: { session } } = await supabase.auth.getSession()
-  if (!session) return []
-
+async function getCloudLoanRow(session) {
   const { data, error } = await supabase
     .from('loans')
     .select('id, data')
@@ -65,66 +72,88 @@ async function getCloudLoans() {
     .limit(1)
 
   if (error) throw error
-  return data && data.length > 0 ? data[0].data : []
+  return data?.[0] ?? null
 }
 
-async function saveCloudLoans(loans) {
-  const { data: { session } } = await supabase.auth.getSession()
-  if (!session) throw new Error('Not logged in')
-
-  const { data: existing } = await supabase
-    .from('loans')
-    .select('id')
-    .eq('user_id', session.user.id)
-    .order('created_at', { ascending: false })
-    .limit(1)
-
-  if (existing && existing.length > 0) {
-    const { error } = await supabase
-      .from('loans')
-      .update({ data: loans })
-      .eq('id', existing[0].id)
-    if (error) throw error
-  } else {
-    const { error } = await supabase
-      .from('loans')
-      .insert({ user_id: session.user.id, data: loans })
-    if (error) throw error
+async function mutateLoans(session, change) {
+  if (!session) {
+    const save = () => {
+      const current = getLocalLoans({ strict: true })
+      const { loans, result } = change(current)
+      if (loans !== current) saveLocalLoans(loans)
+      return result
+    }
+    const locks = globalThis.navigator?.locks
+    return locks ? locks.request(LOCAL_KEY, save) : save()
   }
+
+  for (let attempt = 0; attempt < MAX_SAVE_ATTEMPTS; attempt++) {
+    const row = await getCloudLoanRow(session)
+    const current = row?.data ?? []
+    if (!Array.isArray(current)) throw new Error('Saved loan data is invalid')
+    const { loans, result } = change(current)
+    if (loans === current) return result
+
+    // Store a revision in the existing JSON array so every writer can detect a stale read.
+    const data = loans.length
+      ? [{ ...loans[0], [REVISION_FIELD]: crypto.randomUUID() }, ...loans.slice(1)]
+      : []
+    const table = supabase.from('loans')
+    if (!row) {
+      const { error } = await table.insert({ user_id: session.user.id, data })
+      if (error?.code === '23505') continue
+      if (error) throw error
+      return result
+    }
+
+    const update = table.update({ data }).eq('id', row.id).eq('user_id', session.user.id)
+    const revision = current[0]?.[REVISION_FIELD]
+    const versioned = revision == null ? update.is(REVISION_PATH, null) : update.eq(REVISION_PATH, revision)
+    const { data: saved, error } = await versioned.select('id')
+    if (error) throw error
+    if (saved?.length) return result
+  }
+  throw new Error('Loan data changed while saving. Please try again.')
 }
 
 export async function getLoans(session) {
-  if (session) return await getCloudLoans()
+  if (session) return (await getCloudLoanRow(session))?.data ?? []
   return getLocalLoans()
 }
 
 export async function addLoan(loan, session) {
-  const loans = await getLoans(session)
   const toSave = {
     ...loan,
     id: crypto.randomUUID(),
     createdAt: new Date().toISOString(),
     monthlySnapshots: [],
   }
-  const updated = [...loans, toSave]
-  if (session) await saveCloudLoans(updated)
-  else saveLocalLoans(updated)
-  return toSave
+  return mutateLoans(session, (loans) => ({ loans: [...loans, toSave], result: toSave }))
 }
 
 export async function updateLoan(id, updates, session) {
-  const loans = await getLoans(session)
-  const updated = loans.map(l => l.id === id ? { ...l, ...updates } : l)
-  if (session) await saveCloudLoans(updated)
-  else saveLocalLoans(updated)
-  return updated.find(l => l.id === id)
+  return mutateLoans(session, (loans) => {
+    const current = loans.find(loan => loan.id === id)
+    if (!current) return { loans }
+    const next = { ...current, ...updates }
+    return { loans: loans.map(loan => loan === current ? next : loan), result: next }
+  })
+}
+
+export async function saveLoanPaymentStatus(session, id, paid) {
+  return mutateLoans(session, (loans) => {
+    const current = loans.find(loan => loan.id === id && loan.status !== 'closed')
+    if (!current) return { loans, result: null }
+    if (current.dashboard_emi_paid === paid) return { loans, result: current }
+    const next = { ...current, dashboard_emi_paid: paid }
+    return { loans: loans.map(loan => loan === current ? next : loan), result: next }
+  })
 }
 
 export async function deleteLoan(id, session) {
-  const loans = await getLoans(session)
-  const updated = loans.filter(l => l.id !== id)
-  if (session) await saveCloudLoans(updated)
-  else saveLocalLoans(updated)
+  await mutateLoans(session, (loans) => ({
+    loans: loans.some(loan => loan.id === id) ? loans.filter(loan => loan.id !== id) : loans,
+  }))
 }
 
 /** Loans that are still running (closed loans excluded). */
@@ -164,16 +193,10 @@ export async function migrateLocalToCloud() {
   const realLocalLoans = localLoans.filter(l => l.id !== 'example-1' && l.id !== 'example-2')
   if (realLocalLoans.length === 0) return 0
 
-  const cloudLoans = await getCloudLoans()
-  const merged = [...cloudLoans]
-  let count = 0
-  for (const loan of realLocalLoans) {
-    if (!cloudLoans.find(c => c.id === loan.id)) {
-      merged.push(loan)
-      count++
-    }
-  }
-  await saveCloudLoans(merged)
+  const count = await mutateLoans(session, (loans) => {
+    const missing = realLocalLoans.filter(loan => !loans.some(saved => saved.id === loan.id))
+    return { loans: missing.length ? [...loans, ...missing] : loans, result: missing.length }
+  })
   localStorage.removeItem(LOCAL_KEY)
   return count
 }
