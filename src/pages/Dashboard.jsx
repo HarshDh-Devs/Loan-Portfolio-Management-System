@@ -19,7 +19,7 @@ import { restrictToVerticalAxis } from '@dnd-kit/modifiers'
 import { getActiveLoans, saveLoanPaymentStatus } from '../data/hybridStorage'
 import { getCurrentLoanState } from '../math/engine'
 import {
-  loadAllFinanceData, refreshFinanceData, onFinanceDataChanged, saveSettings, updateItemWith,
+  loadAllFinanceData, refreshFinanceData, onFinanceDataChanged, saveSettings, updateItemWith, mergeEditedFields,
   addCard, deleteCard, reorderCards, patchFinanceData,
   addSubscription, deleteSubscription,
   addExpense, deleteExpense
@@ -99,7 +99,7 @@ export default function Dashboard({ session }) {
   const [loading, setLoading] = useState(true)
   const [balance, setBalance] = useState(0)
   const [saveError, setSaveError] = useState(null)
-  const [isEditingBalance, setIsEditingBalance] = useState(false)
+  const [balanceAtOpen, setBalanceAtOpen] = useState(null)
   const [balanceInput, setBalanceInput] = useState('')
 
   const [cards, setCards] = useState([])
@@ -268,22 +268,34 @@ export default function Dashboard({ session }) {
     await guardedSave(() => reorderCards(session, reordered.map(c => c.id)))
   }
 
-  const handleSaveEditedCard = async (data) => {
-    if (!editingCard) return
-    const saved = await saveItem('card', editingCard.id, (current) => {
-      const updates = { ...data }
-      if ('due_date' in updates) updates.bill_cycle = billCycleFor(current, updates.due_date)
+  const saveDetails = async (type, original, changes) => {
+    if (!Object.keys(changes).length) return true
+
+    const saved = await saveItem(type, original.id, (current) => {
+      const updates = mergeEditedFields(current, original, changes)
+      if (type === 'card' && 'due_date' in updates) updates.bill_cycle = billCycleFor(current, updates.due_date)
       return updates
     })
-    if (saved !== undefined) setEditingCard(null)
+    if (saved === null) setSaveError('This item was removed while you were editing')
+    return Boolean(saved)
+  }
+
+  const handleSaveEditedCard = async (changes) => {
+    if (editingCard && await saveDetails('card', editingCard, changes)) setEditingCard(null)
   }
 
   const handleSaveBalance = async () => {
     const newBalance = parseFloat(balanceInput) || 0
     await guardedSave(async () => {
-      await saveSettings(session, { available_balance: newBalance })
-      setBalance(newBalance)
-      setIsEditingBalance(false)
+      if (newBalance !== Number(balanceAtOpen)) {
+        await saveSettings(session, current => mergeEditedFields(
+          { available_balance: current.available_balance || 0 },
+          { available_balance: balanceAtOpen },
+          { available_balance: newBalance },
+        ))
+        setBalance(newBalance)
+      }
+      setBalanceAtOpen(null)
     })
   }
 
@@ -306,9 +318,13 @@ export default function Dashboard({ session }) {
     setLoans(current => saved ? current.map(item => item.id === loan.id ? saved : item) : current.filter(item => item.id !== loan.id))
   })
 
-  const handleDeletePayment = async (cardId, payment) => {
-    if (!window.confirm(`Delete this payment of ₹${(payment.amount || 0).toLocaleString('en-IN')}?`)) return
-    await saveItem('card', cardId, (current) => removePaymentUpdates(current, payment))
+  const handleDeletePayment = async (card, payment) => {
+    const amount = Number(payment.amount).toLocaleString('en-IN')
+    if (!window.confirm(`Delete this payment of ₹${amount}? If it settled the current bill, that bill will reopen.`)) return
+    await saveItem('card', card.id, (current) => {
+      if (!samePaymentState(current, card)) throw new Error('The card payment status changed. Review its latest history and try again')
+      return removePaymentUpdates(current, payment)
+    })
   }
 
   const handleDelete = async (type, id) => {
@@ -341,22 +357,26 @@ export default function Dashboard({ session }) {
       }
     })
 
-  const updateTotalPaid = (type, id, val, since) =>
-    saveItem(type, id, () => ({
-      total_paid: parseFloat(val) || 0,
-      ...(since !== undefined ? { total_paid_since: since || null } : {}),
-    }))
+  const updateTotalPaid = (type, original, val, since) => {
+    const changes = {}
+    const total = parseFloat(val) || 0
+    if (total !== Number(original.total_paid || 0)) changes.total_paid = total
+    if (since !== (original.total_paid_since || '')) changes.total_paid_since = since || null
+    return saveDetails(type, original, changes)
+  }
 
-  const updateDueDate = (type, id, val) =>
-    saveItem(type, id, (current) => {
-      const parsed = parseInt(val, 10)
-      const day = parsed >= 1 && parsed <= 31 ? parsed : null
-      const updates = { due_date: day }
-      if (type === 'card') updates.bill_cycle = billCycleFor(current, day)
-      return updates
-    })
+  const updateDueDate = (type, original, val) => {
+    const day = val === '' ? null : Number(val)
+    if (day !== null && (!Number.isInteger(day) || day < 1 || day > 31)) {
+      setSaveError('Enter a due day from 1 to 31')
+      return false
+    }
+    const changes = day === (Number(original.due_date) || null) ? {} : { due_date: day }
+    return saveDetails(type, original, changes)
+  }
 
-  const updateNotes = (type, id, val) => saveItem(type, id, () => ({ notes: val }))
+  const updateNotes = (type, original, val) =>
+    saveDetails(type, original, val === (original.notes || '') ? {} : { notes: val })
 
   if (loading) {
     return (
@@ -409,14 +429,14 @@ export default function Dashboard({ session }) {
               <button
                 onClick={() => {
                   setBalanceInput(balance.toString())
-                  setIsEditingBalance(!isEditingBalance)
+                  setBalanceAtOpen(balanceAtOpen === null ? balance : null)
                 }}
                 className="text-xs font-medium text-indigo-600 hover:text-indigo-700 leading-none"
               >
                 Edit
               </button>
             </div>
-            {isEditingBalance && (
+            {balanceAtOpen !== null && (
               <div className="mt-3 flex gap-2">
                 <input
                   type="number"
@@ -560,12 +580,12 @@ export default function Dashboard({ session }) {
                       key={card.id}
                       card={card}
                       disabled={!canDragCards}
-                      onPaymentAction={(action, bill) => savePaymentAction('card', card, action, bill)}
+                      onPaymentAction={(action, bill, shown = card) => savePaymentAction('card', shown, action, bill)}
                       onDelete={() => handleDelete('card', card.id)}
-                      onUpdateBill={(val) => updateBillAmount(card, val)}
-                      onUpdateTotalPaid={(val, since) => updateTotalPaid('card', card.id, val, since)}
-                      onUpdateNotes={(val) => updateNotes('card', card.id, val)}
-                      onUpdateDueDate={(val) => updateDueDate('card', card.id, val)}
+                      onUpdateBill={updateBillAmount}
+                      onUpdateTotalPaid={(original, val, since) => updateTotalPaid('card', original, val, since)}
+                      onUpdateNotes={(original, val) => updateNotes('card', original, val)}
+                      onUpdateDueDate={(original, val) => updateDueDate('card', original, val)}
                       onEdit={() => setEditingCard(card)}
                       onDeletePayment={handleDeletePayment}
                     />
@@ -761,9 +781,9 @@ export default function Dashboard({ session }) {
                   type="subscription"
                   onPaymentAction={(action) => savePaymentAction('subscription', sub, action)}
                   onDelete={() => handleDelete('subscription', sub.id)}
-                  onUpdateTotalPaid={(val, since) => updateTotalPaid('subscription', sub.id, val, since)}
-                  onUpdateNotes={(val) => updateNotes('subscription', sub.id, val)}
-                  onUpdateDueDate={(val) => updateDueDate('subscription', sub.id, val)}
+                  onUpdateTotalPaid={(original, val, since) => updateTotalPaid('subscription', original, val, since)}
+                  onUpdateNotes={(original, val) => updateNotes('subscription', original, val)}
+                  onUpdateDueDate={(original, val) => updateDueDate('subscription', original, val)}
                 />
               ))}
           </div>
@@ -807,9 +827,9 @@ export default function Dashboard({ session }) {
                   type="expense"
                   onPaymentAction={(action) => savePaymentAction('expense', exp, action)}
                   onDelete={() => handleDelete('expense', exp.id)}
-                  onUpdateTotalPaid={(val, since) => updateTotalPaid('expense', exp.id, val, since)}
-                  onUpdateNotes={(val) => updateNotes('expense', exp.id, val)}
-                  onUpdateDueDate={(val) => updateDueDate('expense', exp.id, val)}
+                  onUpdateTotalPaid={(original, val, since) => updateTotalPaid('expense', original, val, since)}
+                  onUpdateNotes={(original, val) => updateNotes('expense', original, val)}
+                  onUpdateDueDate={(original, val) => updateDueDate('expense', original, val)}
                 />
               ))}
           </div>
@@ -1240,9 +1260,9 @@ function PaymentActions({
 
 function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdateTotalPaid, onUpdateNotes, onUpdateDueDate, onEdit, onDeletePayment, dragHandle, isOverlay }) {
   const [showDetails, setShowDetails] = useState(false)
-  const [isEditingTotalPaid, setIsEditingTotalPaid] = useState(false)
-  const [isEditingNotes, setIsEditingNotes] = useState(false)
-  const [isEditingDueDate, setIsEditingDueDate] = useState(false)
+  const [editingTotalPaid, setEditingTotalPaid] = useState(null)
+  const [editingNotes, setEditingNotes] = useState(null)
+  const [editingDueDate, setEditingDueDate] = useState(null)
   const amount = type === 'card' ? item.bill_amount : item.amount
   const isPaid = item.paid
   const billInput = useRef(null)
@@ -1250,7 +1270,9 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
   const showLastPaid = type === 'card' && isPaid && item.last_paid_at
 
   // Local state for the inputs to prevent typing lag
-  const [localAmount, setLocalAmount] = useState(amount || '')
+  const [billDraft, setBillDraft] = useState(null)
+  const currentBillDraft = billDraft && samePaymentState(item, billDraft.original) ? billDraft : null
+  const localAmount = currentBillDraft?.amount ?? (amount || '')
   const [localTotalPaid, setLocalTotalPaid] = useState(item.total_paid || 0)
   const [localSince, setLocalSince] = useState(item.total_paid_since || '')
   const [localNotes, setLocalNotes] = useState(item.notes || '')
@@ -1283,15 +1305,6 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
     return hist
   }, [item.payment_history, item.last_paid_amount, item.last_paid_at])
 
-  // Update local state if the parent amount changes
-  useEffect(() => {
-    setLocalAmount(amount || '')
-    setLocalTotalPaid(item.total_paid || 0)
-    setLocalSince(item.total_paid_since || '')
-    setLocalNotes(item.notes || '')
-    setLocalDueDate(item.due_date || '')
-  }, [amount, item.total_paid, item.total_paid_since, item.notes, item.due_date])
-
   useEffect(() => {
     if (!isPaid && focusNextBill.current) {
       billInput.current?.focus()
@@ -1299,10 +1312,14 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
     }
   }, [isPaid])
 
-  const handleKeyDown = (e) => {
-    if (e.key === 'Enter') {
-      onUpdateBill(localAmount)
-    }
+  const saveBill = async () => {
+    if (!currentBillDraft) return
+    const saved = await onUpdateBill(currentBillDraft.original, currentBillDraft.amount)
+    if (saved) setBillDraft(draft => draft === currentBillDraft ? null : draft)
+  }
+
+  const saveDueDate = async () => {
+    if (await onUpdateDueDate(editingDueDate, localDueDate)) setEditingDueDate(null)
   }
 
   const dueTone = type === 'card'
@@ -1362,7 +1379,7 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
 
         {/* 3. Due date */}
         <Stat label="Due" className="min-w-[170px] xl:min-w-0">
-          {isEditingDueDate ? (
+          {editingDueDate ? (
             <span className="inline-flex items-center gap-1.5">
               <input
                 type="number"
@@ -1370,21 +1387,21 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
                 value={localDueDate}
                 onChange={(e) => setLocalDueDate(e.target.value)}
                 onKeyDown={(e) => {
-                  if (e.key === 'Enter') { onUpdateDueDate(localDueDate); setIsEditingDueDate(false) }
-                  if (e.key === 'Escape') setIsEditingDueDate(false)
+                  if (e.key === 'Enter') void saveDueDate()
+                  if (e.key === 'Escape') setEditingDueDate(null)
                 }}
                 autoFocus
                 className="w-14 h-7 px-1.5 text-sm tabular-nums border border-slate-200 rounded-md focus:outline-none focus:ring-1 focus:ring-indigo-500 bg-white text-center"
               />
               <button
-                onClick={() => { onUpdateDueDate(localDueDate); setIsEditingDueDate(false) }}
+                onClick={saveDueDate}
                 className="w-6 h-6 inline-flex items-center justify-center rounded-md text-emerald-600 hover:bg-emerald-50"
                 title="Save due day"
               >
                 ✓
               </button>
               <button
-                onClick={() => setIsEditingDueDate(false)}
+                onClick={() => setEditingDueDate(null)}
                 className="w-6 h-6 inline-flex items-center justify-center rounded-md text-slate-400 hover:bg-slate-100"
                 title="Cancel"
               >
@@ -1396,7 +1413,10 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
               <DueValue caption={dueLabel} tone={dueTone} />
               {!isOverlay && (
                 <button
-                  onClick={() => setIsEditingDueDate(true)}
+                  onClick={() => {
+                    setLocalDueDate(item.due_date || '')
+                    setEditingDueDate(item)
+                  }}
                   title="Edit due day"
                   className="w-6 h-6 shrink-0 inline-flex items-center justify-center rounded-md text-slate-300 hover:text-indigo-500 hover:bg-slate-100 transition-colors"
                 >
@@ -1460,7 +1480,7 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
               <>
                 {localAmount.toString() !== (amount || '').toString() && (
                   <button
-                    onClick={() => onUpdateBill(localAmount)}
+                    onClick={saveBill}
                     className="h-8 px-2 text-xs font-semibold text-emerald-600 hover:bg-emerald-50 rounded-lg transition-colors"
                   >
                     Save
@@ -1470,8 +1490,8 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
                   type="number"
                   ref={billInput}
                   value={localAmount}
-                  onChange={(e) => setLocalAmount(e.target.value)}
-                  onKeyDown={handleKeyDown}
+                  onChange={(e) => setBillDraft({ original: currentBillDraft?.original ?? item, amount: e.target.value })}
+                  onKeyDown={(e) => { if (e.key === 'Enter') void saveBill() }}
                   placeholder="Set bill"
                   aria-label="Bill amount"
                   className="w-28 h-8 px-3 text-sm tabular-nums border border-slate-200 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500 bg-slate-50/30 transition-all placeholder:text-slate-400"
@@ -1482,15 +1502,17 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
             <PaymentActions
               paid={isPaid}
               itemName={item.nickname}
-              canMarkPaid={type !== 'card' || String(localAmount).trim() !== '' || Number(amount) > 0}
+              canMarkPaid={type !== 'card' || String(localAmount).trim() !== ''}
               canUndo={Boolean(item.settle_undo)}
-              onMarkPaid={() => {
+              onMarkPaid={async () => {
                 // Use a card bill typed on screen even if it hasn't been saved yet.
                 const typed = String(localAmount).trim()
                 const pending = type === 'card' && !isPaid && typed !== '' && typed !== String(amount || '')
                   ? (parseFloat(typed) || 0)
                   : undefined
-                return onPaymentAction('mark', pending)
+                const shown = pending === undefined ? undefined : currentBillDraft?.original
+                const saved = await onPaymentAction('mark', pending, shown)
+                if (saved?.paid) setBillDraft(null)
               }}
               onUndo={() => onPaymentAction('undo')}
               onStartNext={async () => {
@@ -1592,14 +1614,14 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
                   onClick={() => {
                     setLocalTotalPaid(item.total_paid || 0)
                     setLocalSince(item.total_paid_since || '')
-                    setIsEditingTotalPaid(!isEditingTotalPaid)
+                    setEditingTotalPaid(editingTotalPaid ? null : item)
                   }}
                   className="text-[9px] font-bold text-indigo-500 hover:text-indigo-600 uppercase tracking-widest"
                 >
-                  {isEditingTotalPaid ? 'Cancel' : 'Edit'}
+                  {editingTotalPaid ? 'Cancel' : 'Edit'}
                 </button>
               </div>
-              {isEditingTotalPaid ? (
+              {editingTotalPaid ? (
                 <div className="flex flex-wrap items-end gap-2 mt-1">
                   <label className="flex flex-col gap-0.5">
                     <span className="text-[10px] text-slate-400">Amount</span>
@@ -1621,9 +1643,8 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
                     />
                   </label>
                   <button
-                    onClick={() => {
-                      onUpdateTotalPaid(localTotalPaid, localSince)
-                      setIsEditingTotalPaid(false)
+                    onClick={async () => {
+                      if (await onUpdateTotalPaid(editingTotalPaid, localTotalPaid, localSince)) setEditingTotalPaid(null)
                     }}
                     className="h-8 px-3 text-xs font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-md"
                   >
@@ -1685,13 +1706,16 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
               <div className="flex items-center gap-2">
                 <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">Notes</p>
                 <button
-                  onClick={() => setIsEditingNotes(!isEditingNotes)}
+                  onClick={() => {
+                    setLocalNotes(item.notes || '')
+                    setEditingNotes(editingNotes ? null : item)
+                  }}
                   className="text-[9px] font-bold text-indigo-500 hover:text-indigo-600 uppercase tracking-widest"
                 >
-                  {isEditingNotes ? 'Cancel' : (item.notes ? 'Edit' : '+ Add Note')}
+                  {editingNotes ? 'Cancel' : (item.notes ? 'Edit' : '+ Add Note')}
                 </button>
               </div>
-              {isEditingNotes ? (
+              {editingNotes ? (
                 <div className="flex flex-col gap-2 mt-1">
                   <textarea
                     value={localNotes}
@@ -1701,9 +1725,8 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
                     placeholder="Enter note..."
                   />
                   <button
-                    onClick={() => {
-                      onUpdateNotes(localNotes)
-                      setIsEditingNotes(false)
+                    onClick={async () => {
+                      if (await onUpdateNotes(editingNotes, localNotes)) setEditingNotes(null)
                     }}
                     className="self-end px-3 py-1 bg-indigo-600 text-white text-[10px] font-bold rounded-lg hover:bg-indigo-700 uppercase tracking-widest transition-all"
                   >
@@ -1727,7 +1750,7 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
           {type === 'card' && (
             <PaymentHistory
               payments={effectiveHistory}
-              onDeletePayment={(p) => onDeletePayment?.(item.id, p)}
+              onDeletePayment={(p) => onDeletePayment?.(item, p)}
             />
           )}
         </div>
@@ -1736,8 +1759,26 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
   )
 }
 
+function cardFormData(card) {
+  const feeType = card.annual_fee_type || 'LTF'
+  return {
+    nickname: card.nickname || '',
+    due_date: parseInt(card.due_date, 10) || null,
+    notes: card.notes || '',
+    card_name: card.card_name || '',
+    annual_fee_type: feeType,
+    annual_fee: feeType === 'paid' && card.annual_fee != null && card.annual_fee !== '' ? parseFloat(card.annual_fee) : null,
+    fee_month: feeType === 'paid' ? (card.fee_month || '') : null,
+    waiver_amount: feeType === 'paid' && card.waiver_amount != null && card.waiver_amount !== '' ? parseFloat(card.waiver_amount) : null,
+    credit_limit: parseFloat(card.credit_limit) || null,
+    statement_date: parseInt(card.statement_date, 10) || null,
+    bank: card.bank || null,
+  }
+}
+
 function AddModal({ type, editItem, onClose, onAdd }) {
   const isEdit = Boolean(editItem)
+  const [saving, setSaving] = useState(false)
   const [nickname, setNickname] = useState(editItem?.nickname || '')
   const [cardName, setCardName] = useState(editItem?.card_name || '')
   const [amount, setAmount] = useState(editItem?.amount ?? '')
@@ -1757,35 +1798,28 @@ function AddModal({ type, editItem, onClose, onAdd }) {
     expense: 'Add Expense'
   }
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault()
+    if (saving) return
     if (!nickname) return alert('Nickname is required')
 
-    const data = {
-      nickname,
-      due_date: dueDate === '' || dueDate == null ? null : parseInt(dueDate, 10),
-      notes: notes,
-    }
+    const data = type === 'card' ? cardFormData({
+      nickname, notes, due_date: dueDate, card_name: cardName, annual_fee_type: feeType,
+      annual_fee: annualFee, fee_month: feeMonth, waiver_amount: waiverAmount,
+      credit_limit: creditLimit, statement_date: statementDate, bank,
+    }) : { nickname, notes, due_date: parseInt(dueDate, 10) || null, amount: parseFloat(amount) || 0 }
 
-    if (!isEdit) {
-      data.paid = false
+    setSaving(true)
+    try {
+      if (isEdit) {
+        const initial = cardFormData(editItem)
+        await onAdd(Object.fromEntries(Object.entries(data).filter(([field, value]) => !Object.is(value, initial[field]))))
+      } else {
+        await onAdd({ ...data, paid: false, ...(type === 'card' ? { bill_amount: 0 } : {}) })
+      }
+    } finally {
+      setSaving(false)
     }
-
-    if (type === 'card') {
-      data.card_name = cardName
-      data.annual_fee_type = feeType
-      data.annual_fee = feeType === 'paid' ? parseFloat(annualFee) : null
-      data.fee_month = feeType === 'paid' ? feeMonth : null
-      data.waiver_amount = feeType === 'paid' ? parseFloat(waiverAmount) : null
-      data.credit_limit = parseFloat(creditLimit) || null
-      data.statement_date = statementDate === '' || statementDate == null ? null : parseInt(statementDate, 10)
-      data.bank = bank || null
-      if (!isEdit) data.bill_amount = 0
-    } else {
-      data.amount = parseFloat(amount) || 0
-    }
-
-    onAdd(data)
   }
 
   return (
@@ -1793,7 +1827,7 @@ function AddModal({ type, editItem, onClose, onAdd }) {
       <div className="bg-white rounded-2xl w-full max-w-md shadow-2xl overflow-hidden">
         <div className="px-6 py-4 border-b border-gray-100 flex items-center justify-between">
           <h3 className="text-sm font-bold text-gray-900 uppercase tracking-widest">{titles[type]}</h3>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600">✕</button>
+          <button onClick={onClose} disabled={saving} className="text-gray-400 hover:text-gray-600">✕</button>
         </div>
         <form onSubmit={handleSubmit} className="p-6 space-y-4 max-h-[80vh] overflow-y-auto">
           <div className="space-y-1">
@@ -1957,9 +1991,10 @@ function AddModal({ type, editItem, onClose, onAdd }) {
 
           <button
             type="submit"
-            className="w-full bg-indigo-600 text-white font-bold py-3 rounded-lg hover:bg-indigo-700 transition-colors mt-6 text-xs uppercase tracking-widest"
+            disabled={saving}
+            className="w-full bg-indigo-600 text-white font-bold py-3 rounded-lg hover:bg-indigo-700 transition-colors mt-6 text-xs uppercase tracking-widest disabled:opacity-50"
           >
-            {isEdit ? 'Save changes' : `Add ${type}`}
+            {saving ? 'Saving…' : isEdit ? 'Save changes' : `Add ${type}`}
           </button>
         </form>
       </div>
