@@ -21,13 +21,14 @@ const paise = (value) => {
  */
 export function billCycleFor(item, dueDay = item.due_date, today = new Date()) {
   const current = normalizeMonthKey(item.bill_cycle)
-  if (dueDay && hasOpenedBillCycle(item)) return current
+  const nextDueCycle = getUpcomingDueCycleKey(dueDay, today)
+  if (nextDueCycle && hasOpenedBillCycle(item, nextDueCycle)) return current
   if (!item.paid && current && item.due_date) {
     const upcoming = getUpcomingDueCycleKey(item.due_date, today)
     const difference = cycleValue(current) - cycleValue(upcoming)
     if (upcoming && (difference > 0 || (difference < 0 && num(item.bill_amount ?? item.amount) > 0))) return current
   }
-  if (dueDay) return getUpcomingDueCycleKey(dueDay, today)
+  if (dueDay) return nextDueCycle
   return current || null
 }
 
@@ -43,7 +44,10 @@ export function startNextBillUpdates(item, type, today = new Date()) {
   let billCycle = getUpcomingDueCycleKey(item.due_date, today)
   if (billCycle && /^\d{4}-(0[1-9]|1[0-2])$/.test(settledCycle || '')) {
     const [year, month] = settledCycle.split('-').map(Number)
-    billCycle = monthKey(new Date(year, month, 1))
+    const afterSettlement = monthKey(new Date(year, month, 1))
+    if (type !== 'card' || cycleValue(afterSettlement) > cycleValue(billCycle)) {
+      billCycle = afterSettlement
+    }
   }
 
   const updates = { paid: false, payment_state_id: crypto.randomUUID(), settle_undo: null, bill_cycle: billCycle }
@@ -95,7 +99,7 @@ export function toggleSettledUpdates(item, type, billOverride) {
     const bill = num(billAmount)
     const now = new Date().toISOString()
 
-    const prevCycle = hasOverride ? billCycleFor({ ...item, bill_amount: bill }) : (item.bill_cycle ?? null)
+    const prevCycle = hasOverride ? billCycleFor(item) : (item.bill_cycle ?? null)
 
     const updates = {
       paid: true,
@@ -160,49 +164,76 @@ export function toggleSettledUpdates(item, type, billOverride) {
 
 /**
  * Delete one payment from a card's history, keeping every related field
- * consistent: total paid, the "last paid" record (so the deleted payment is
- * not re-added on the next load) and the undo record.
- * Returns null when the payment is already gone (so a double click can't
- * subtract it twice).
+ * consistent. Deleting the active settlement also reopens its bill.
  */
 export function removePaymentUpdates(card, payment) {
   const history = card.payment_history || []
-  let idx = payment.id ? history.findIndex(p => p.id === payment.id) : -1
-  if (idx < 0) {
-    idx = history.findIndex(p => p.paid_at === payment.paid_at && num(p.amount) === num(payment.amount))
-  }
-  const isLastPaidRecord = Boolean(card.last_paid_at) && card.last_paid_at === payment.paid_at
-  if (idx < 0 && !isLastPaidRecord) return null
+  const matchesPayment = (record) => record.paid_at === payment.paid_at && Number(record.amount) === Number(payment.amount)
+  const matchesIdentity = p => payment.id ? p.id === payment.id : matchesPayment(p)
+  const index = history.findIndex(matchesIdentity)
+  const isLastPaidRecord = Boolean(card.last_paid_at) && matchesPayment({
+    paid_at: card.last_paid_at, amount: card.last_paid_amount,
+  })
 
-  const nextHistory = idx >= 0 ? history.filter((_, i) => i !== idx) : history
+  // A missing ID means this may be a legacy last-paid record shown before backfill.
+  if (index < 0 && (payment.id || !isLastPaidRecord || history.some(p => p.paid_at === payment.paid_at))) return null
+  const removed = index >= 0 ? history[index] : payment
+  if (!matchesPayment(removed) || history.some((p, i) => i !== index && matchesIdentity(p))) {
+    throw new Error('This payment could not be uniquely identified. Refresh the dashboard and review its history')
+  }
+
+  const amount = Number(removed.amount)
+  if (!Number.isFinite(amount) || amount <= 0) throw new Error('This payment has an invalid saved amount')
+  const undo = card.settle_undo
+  if (card.paid && !undo?.payment_id && isLastPaidRecord && history.some((p, i) => i !== index && matchesPayment(p))) {
+    throw new Error('The payment that settled this bill could not be uniquely identified')
+  }
+  const reopensBill = Boolean(card.paid) && (undo?.payment_id ? removed.id === undo.payment_id : isLastPaidRecord)
+  if (reopensBill && Number(card.bill_amount ?? 0) !== 0) {
+    throw new Error('This card already has a bill amount. Review the bill before deleting its payment')
+  }
+
+  const nextHistory = index >= 0 ? history.filter((_, i) => i !== index) : history
   const updates = {
     payment_history: nextHistory,
-    total_paid: Math.max(0, num(card.total_paid) - num(payment.amount)),
+    total_paid: Math.max(0, num(card.total_paid) - amount),
   }
 
-  if (isLastPaidRecord) {
-    const latest = nextHistory.reduce(
-      (best, p) => (!best || new Date(p.paid_at) > new Date(best.paid_at) ? p : best),
-      null,
-    )
+  if (reopensBill || isLastPaidRecord) {
+    const previous = reopensBill && undo?.prev?.last_paid_at && undo.prev.last_paid_at !== removed.paid_at
+      ? { paid_at: undo.prev.last_paid_at, amount: undo.prev.last_paid_amount }
+      : null
+    const latest = latestPayment(nextHistory, previous)
     updates.last_paid_amount = latest ? num(latest.amount) : null
     updates.last_paid_at = latest ? latest.paid_at : null
   }
 
-  const undo = card.settle_undo
-  const removed = idx >= 0 ? history[idx] : payment
-  if (undo && ((undo.payment_id && removed.id === undo.payment_id) || (!removed.id && isLastPaidRecord))) {
-    // The settlement's payment is gone; undoing it later must not subtract it again.
-    updates.settle_undo = { ...undo, payment_id: null, amount: 0 }
-  } else if (undo?.prev?.last_paid_at && undo.prev.last_paid_at === removed.paid_at) {
+  if (reopensBill) {
+    return {
+      ...updates,
+      paid: false,
+      payment_state_id: crypto.randomUUID(),
+      settle_undo: null,
+      bill_amount: amount,
+      bill_cycle: undo?.prev?.bill_cycle ?? card.settled_cycle ?? card.bill_cycle ?? null,
+      settled_cycle: undo?.prev?.settled_cycle ?? null,
+    }
+  }
+
+  if (undo?.prev?.last_paid_at === removed.paid_at && Number(undo?.prev?.last_paid_amount) === amount) {
     // Undoing the current settlement must not bring a deleted older payment back.
-    const previous = nextHistory
-      .filter(p => p.id ? p.id !== undo.payment_id : p.paid_at !== card.last_paid_at)
-      .reduce((latest, p) => (!latest || new Date(p.paid_at) > new Date(latest.paid_at) ? p : latest), null)
+    const previous = latestPayment(nextHistory.filter(p => undo.payment_id ? p.id !== undo.payment_id : p.paid_at !== card.last_paid_at))
     updates.settle_undo = {
       ...undo,
       prev: { ...undo.prev, last_paid_amount: previous?.amount ?? null, last_paid_at: previous?.paid_at ?? null },
     }
   }
   return updates
+}
+
+function latestPayment(history, previous = null) {
+  return history.reduce(
+    (latest, p) => (!latest || new Date(p.paid_at) >= new Date(latest.paid_at) ? p : latest),
+    previous,
+  )
 }
