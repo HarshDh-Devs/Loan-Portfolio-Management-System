@@ -687,11 +687,13 @@ export default function Dashboard({ session }) {
                     </Stat>
 
                     <div className="flex-1 xl:flex-none flex items-center gap-2 justify-end">
-                      <PaymentButton
-                        paid={isPaid}
-                        onToggle={() => setLoanPaid(loan.id, !isPaid)}
-                        undoTitle="Undo: marks this EMI as unpaid"
-                      />
+                      {!isCcEmi && (
+                        <PaymentButton
+                          paid={isPaid}
+                          onToggle={() => setLoanPaid(loan.id, !isPaid)}
+                          undoTitle="Undo: marks this EMI as unpaid"
+                        />
+                      )}
                       <button
                         onClick={() => navigate('/loans')}
                         className="h-8 px-3 inline-flex items-center gap-1 text-xs font-semibold text-slate-500 hover:text-indigo-600 hover:bg-slate-100 rounded-lg transition-colors whitespace-nowrap"
