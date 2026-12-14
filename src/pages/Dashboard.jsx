@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useId, useMemo, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   DndContext,
@@ -24,7 +24,7 @@ import {
   addSubscription, deleteSubscription,
   addExpense, deleteExpense
 } from '../data/financeStorage'
-import { billCycleFor, toggleSettledUpdates, removePaymentUpdates } from '../utils/payments'
+import { billCycleFor, toggleSettledUpdates, removePaymentUpdates, samePaymentState, startNextBillUpdates } from '../utils/payments'
 import { formatINR, formatDateTime } from '../utils/format'
 import {
   CARD_STATUS,
@@ -32,6 +32,7 @@ import {
   cardRowClass,
   compareUpcomingDue,
   daysBetween,
+  dueDateInCycle,
   ensureCardSortOrder,
   formatDueCaption,
   getCardDueInfo,
@@ -287,16 +288,22 @@ export default function Dashboard({ session }) {
   }
 
   // `billOverride`: a bill typed on screen but not yet saved, paid as-is.
-  const togglePaid = (type, item, billOverride) =>
+  const savePaymentAction = (type, item, action, billOverride) =>
     saveItem(type, item.id, (current) => {
-      if (Boolean(current.paid) !== Boolean(item.paid)) return null
+      if (!samePaymentState(current, item)) return null
+      if (action === 'next') return startNextBillUpdates(current, type)
+      if (action === 'undo' ? !current.paid || !current.settle_undo : current.paid) return null
+      if (type === 'card' && action === 'mark' && toPaise(current.bill_amount) !== toPaise(item.bill_amount) &&
+          (billOverride == null || toPaise(current.bill_amount) !== toPaise(billOverride))) {
+        throw new Error('The card bill amount changed. Check the latest amount and try again.')
+      }
       return toggleSettledUpdates(current, type, billOverride)
     })
 
-  const setLoanPaid = (id, paid) => guardedSave(async () => {
-    const saved = await saveLoanPaymentStatus(session, id, paid)
+  const setLoanPaid = (loan, paid) => guardedSave(async () => {
+    const saved = await saveLoanPaymentStatus(session, loan, paid)
     loanRefreshVersion.current++
-    setLoans(current => saved ? current.map(loan => loan.id === id ? saved : loan) : current.filter(loan => loan.id !== id))
+    setLoans(current => saved ? current.map(item => item.id === loan.id ? saved : item) : current.filter(item => item.id !== loan.id))
   })
 
   const handleDeletePayment = async (cardId, payment) => {
@@ -320,12 +327,19 @@ export default function Dashboard({ session }) {
     })
   }
 
-  const updateBillAmount = (id, val) =>
-    saveItem('card', id, (current) => ({
-      bill_amount: parseFloat(val) || 0,
-      // Correcting an overdue bill keeps it in its original (overdue) cycle.
-      bill_cycle: billCycleFor(current),
-    }))
+  const updateBillAmount = (card, val) =>
+    saveItem('card', card.id, (current) => {
+      if (current.paid || !samePaymentState(current, card)) return null
+      const nextAmount = parseFloat(val) || 0
+      if (toPaise(current.bill_amount) !== toPaise(card.bill_amount) && toPaise(current.bill_amount) !== toPaise(nextAmount)) {
+        throw new Error('The card bill amount changed. Check the latest amount and try again.')
+      }
+      return {
+        bill_amount: nextAmount,
+        // Correcting an overdue bill keeps it in its original (overdue) cycle.
+        bill_cycle: billCycleFor(current),
+      }
+    })
 
   const updateTotalPaid = (type, id, val, since) =>
     saveItem(type, id, () => ({
@@ -546,9 +560,9 @@ export default function Dashboard({ session }) {
                       key={card.id}
                       card={card}
                       disabled={!canDragCards}
-                      onTogglePaid={(bill) => togglePaid('card', card, bill)}
+                      onPaymentAction={(action, bill) => savePaymentAction('card', card, action, bill)}
                       onDelete={() => handleDelete('card', card.id)}
-                      onUpdateBill={(val) => updateBillAmount(card.id, val)}
+                      onUpdateBill={(val) => updateBillAmount(card, val)}
                       onUpdateTotalPaid={(val, since) => updateTotalPaid('card', card.id, val, since)}
                       onUpdateNotes={(val) => updateNotes('card', card.id, val)}
                       onUpdateDueDate={(val) => updateDueDate('card', card.id, val)}
@@ -564,7 +578,6 @@ export default function Dashboard({ session }) {
                         item={activeCard}
                         type="card"
                         isOverlay
-                        onTogglePaid={() => { }}
                         onDelete={() => { }}
                         onUpdateBill={() => { }}
                         onUpdateTotalPaid={() => { }}
@@ -688,10 +701,9 @@ export default function Dashboard({ session }) {
 
                     <div className="flex-1 xl:flex-none flex items-center gap-2 justify-end">
                       {!isCcEmi && (
-                        <PaymentButton
+                        <PaymentActions
                           paid={isPaid}
-                          onToggle={() => setLoanPaid(loan.id, !isPaid)}
-                          undoTitle="Undo: marks this EMI as unpaid"
+                          onToggle={() => setLoanPaid(loan, !isPaid)}
                         />
                       )}
                       <button
@@ -747,7 +759,7 @@ export default function Dashboard({ session }) {
                   key={sub.id}
                   item={sub}
                   type="subscription"
-                  onTogglePaid={() => togglePaid('subscription', sub)}
+                  onPaymentAction={(action) => savePaymentAction('subscription', sub, action)}
                   onDelete={() => handleDelete('subscription', sub.id)}
                   onUpdateTotalPaid={(val, since) => updateTotalPaid('subscription', sub.id, val, since)}
                   onUpdateNotes={(val) => updateNotes('subscription', sub.id, val)}
@@ -793,7 +805,7 @@ export default function Dashboard({ session }) {
                   key={exp.id}
                   item={exp}
                   type="expense"
-                  onTogglePaid={() => togglePaid('expense', exp)}
+                  onPaymentAction={(action) => savePaymentAction('expense', exp, action)}
                   onDelete={() => handleDelete('expense', exp.id)}
                   onUpdateTotalPaid={(val, since) => updateTotalPaid('expense', exp.id, val, since)}
                   onUpdateNotes={(val) => updateNotes('expense', exp.id, val)}
@@ -1154,41 +1166,88 @@ function DueValue({ caption, tone }) {
   )
 }
 
-function PaymentButton({ paid, onToggle, undoTitle = 'Undo: restores the bill and removes this payment' }) {
+function PaymentActions({
+  paid, onToggle, onMarkPaid, onStartNext, onUndo, itemName, canMarkPaid = true, canUndo = true,
+}) {
   const [saving, setSaving] = useState(false)
+  const menuId = useId()
+  const menu = useRef(null)
+  const buttonClass = 'h-8 px-3 text-xs font-semibold rounded-lg border border-slate-200 bg-white text-slate-700 whitespace-nowrap transition-colors hover:border-indigo-500 hover:text-indigo-600 disabled:opacity-60'
 
-  const handleClick = async () => {
+  const run = async (action) => {
     setSaving(true)
     try {
-      await onToggle()
+      await action()
     } finally {
       setSaving(false)
     }
   }
 
+  if (onToggle || !paid) {
+    return (
+      <button
+        type="button"
+        onClick={() => run(onToggle ?? onMarkPaid)}
+        disabled={saving || !canMarkPaid}
+        title={paid ? 'Mark EMI as unpaid' : undefined}
+        className={paid ? 'h-8 px-3.5 text-xs font-semibold rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 whitespace-nowrap disabled:opacity-60' : buttonClass}
+      >
+        {paid ? 'Settled ✓' : 'Mark paid'}
+      </button>
+    )
+  }
+
+  const positionMenu = (event) => {
+    const anchor = event.currentTarget.getBoundingClientRect()
+    const width = 160
+    menu.current.style.left = `${Math.max(8, anchor.right - width)}px`
+    menu.current.style.top = `${anchor.bottom + 48 <= window.innerHeight ? anchor.bottom + 4 : Math.max(8, anchor.top - 44)}px`
+  }
+
   return (
-    <button
-      type="button"
-      onClick={handleClick}
-      disabled={saving}
-      title={paid ? undoTitle : undefined}
-      className={`h-8 px-3.5 text-xs font-semibold rounded-lg border whitespace-nowrap transition-all disabled:opacity-60 ${paid
-        ? 'bg-emerald-50 border-emerald-200 text-emerald-600 hover:bg-emerald-100'
-        : 'bg-white border-slate-200 text-slate-700 hover:border-indigo-500 hover:text-indigo-600 active:scale-95'
-        }`}
-    >
-      {paid ? 'Settled ✓' : 'Mark paid'}
-    </button>
+    <div className="flex items-center gap-1.5">
+      <span className="px-2 py-1 text-xs font-semibold rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 whitespace-nowrap">Settled ✓</span>
+      <button type="button" onClick={() => run(onStartNext)} disabled={saving} className={buttonClass}>
+        Start next bill
+      </button>
+      <button
+        type="button"
+        aria-label={`Payment options for ${itemName}`}
+        popoverTarget={menuId}
+        onClick={positionMenu}
+        disabled={saving}
+        className={`${iconButton} text-lg hover:bg-slate-100 hover:text-slate-700 disabled:opacity-60`}
+      >
+        <span aria-hidden="true">⋯</span>
+      </button>
+      <div id={menuId} popover="auto" ref={menu} className="fixed inset-auto m-0 w-40 rounded-lg border border-slate-200 bg-white p-1 shadow-lg">
+        <button
+          type="button"
+          disabled={saving || !canUndo}
+          title={canUndo ? undefined : 'Undo details are unavailable for this payment'}
+          onClick={() => {
+            menu.current.hidePopover()
+            void run(onUndo)
+          }}
+          className="w-full rounded-md px-3 py-1.5 text-left text-sm text-slate-700 hover:bg-slate-100 disabled:opacity-60"
+        >
+          Undo payment
+        </button>
+      </div>
+    </div>
   )
 }
 
-function ItemCard({ item, type, onTogglePaid, onDelete, onUpdateBill, onUpdateTotalPaid, onUpdateNotes, onUpdateDueDate, onEdit, onDeletePayment, dragHandle, isOverlay }) {
+function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdateTotalPaid, onUpdateNotes, onUpdateDueDate, onEdit, onDeletePayment, dragHandle, isOverlay }) {
   const [showDetails, setShowDetails] = useState(false)
   const [isEditingTotalPaid, setIsEditingTotalPaid] = useState(false)
   const [isEditingNotes, setIsEditingNotes] = useState(false)
   const [isEditingDueDate, setIsEditingDueDate] = useState(false)
   const amount = type === 'card' ? item.bill_amount : item.amount
   const isPaid = item.paid
+  const billInput = useRef(null)
+  const focusNextBill = useRef(false)
+  const showLastPaid = type === 'card' && isPaid && item.last_paid_at
 
   // Local state for the inputs to prevent typing lag
   const [localAmount, setLocalAmount] = useState(amount || '')
@@ -1197,9 +1256,11 @@ function ItemCard({ item, type, onTogglePaid, onDelete, onUpdateBill, onUpdateTo
   const [localNotes, setLocalNotes] = useState(item.notes || '')
   const [localDueDate, setLocalDueDate] = useState(item.due_date || '')
   const dueInfo = type === 'card' ? getCardDueInfo(item) : null
-  const statusMeta = dueInfo ? CARD_STATUS[dueInfo.status] : null
+  const statusMeta = dueInfo && (!isPaid || isOverlay) ? CARD_STATUS[dueInfo.status] : null
   const feeInfo = type === 'card' ? getFeeWaiverInfo(item) : null
-  const upcomingDue = item.due_date ? getUpcomingDueDate(item.due_date) : null
+  const recurringDue = !isPaid && item.bill_cycle ? dueDateInCycle(item.due_date, item.bill_cycle) : null
+  const upcomingDue = recurringDue || getUpcomingDueDate(item.due_date)
+  const recurringDaysOverdue = recurringDue ? Math.max(0, daysBetween(recurringDue, new Date())) : 0
 
   // Credit limit utilization for this card
   const creditLimit = Number(item.credit_limit) || 0
@@ -1211,7 +1272,7 @@ function ItemCard({ item, type, onTogglePaid, onDelete, onUpdateBill, onUpdateTo
   const bankMeta = type === 'card' ? getCardBank(item) : null
   const dueLabel = type === 'card'
     ? dueInfo.caption
-    : (upcomingDue ? formatDueCaption(upcomingDue) : (item.due_date ? getOrdinal(item.due_date) : '—'))
+    : (upcomingDue ? formatDueCaption(upcomingDue, recurringDaysOverdue) : (item.due_date ? getOrdinal(item.due_date) : '—'))
 
   // Seamlessly incorporate existing last_paid into payment history if not yet recorded
   const effectiveHistory = useMemo(() => {
@@ -1230,6 +1291,13 @@ function ItemCard({ item, type, onTogglePaid, onDelete, onUpdateBill, onUpdateTo
     setLocalNotes(item.notes || '')
     setLocalDueDate(item.due_date || '')
   }, [amount, item.total_paid, item.total_paid_since, item.notes, item.due_date])
+
+  useEffect(() => {
+    if (!isPaid && focusNextBill.current) {
+      billInput.current?.focus()
+      focusNextBill.current = false
+    }
+  }, [isPaid])
 
   const handleKeyDown = (e) => {
     if (e.key === 'Enter') {
@@ -1340,18 +1408,14 @@ function ItemCard({ item, type, onTogglePaid, onDelete, onUpdateBill, onUpdateTo
         </Stat>
 
         {/* 4. Amount (or last payment once settled) */}
-        <Stat label={type === 'card' && isPaid && item.last_paid_at ? 'Last paid' : 'Amount'} className="min-w-[110px] xl:min-w-0">
-          {isPaid ? (
-            type === 'card' && item.last_paid_at ? (
-              <>
-                <span className="font-semibold text-gray-900 tabular-nums">{formatINR(item.last_paid_amount || 0)}</span>
-                <span className="block text-[11px] text-slate-500 truncate" title={formatDateTime(item.last_paid_at)}>
-                  {formatDateTime(item.last_paid_at)}
-                </span>
-              </>
-            ) : (
-              <span className="inline-flex text-xs font-semibold text-emerald-600 bg-emerald-50 px-2 py-px rounded-full border border-emerald-200">Paid</span>
-            )
+        <Stat label={showLastPaid ? 'Last paid' : 'Amount'} className="min-w-[110px] xl:min-w-0">
+          {showLastPaid ? (
+            <>
+              <span className="font-semibold text-gray-900 tabular-nums">{formatINR(item.last_paid_amount || 0)}</span>
+              <span className="block text-[11px] text-slate-500 truncate" title={formatDateTime(item.last_paid_at)}>
+                {formatDateTime(item.last_paid_at)}
+              </span>
+            </>
           ) : (amount || 0) > 0 ? (
             <span className="font-semibold text-gray-900 tabular-nums">{formatINR(amount, amount % 1 ? 2 : 0)}</span>
           ) : (
@@ -1404,6 +1468,7 @@ function ItemCard({ item, type, onTogglePaid, onDelete, onUpdateBill, onUpdateTo
                 )}
                 <input
                   type="number"
+                  ref={billInput}
                   value={localAmount}
                   onChange={(e) => setLocalAmount(e.target.value)}
                   onKeyDown={handleKeyDown}
@@ -1414,15 +1479,24 @@ function ItemCard({ item, type, onTogglePaid, onDelete, onUpdateBill, onUpdateTo
               </>
             )}
 
-            <PaymentButton
+            <PaymentActions
               paid={isPaid}
-              onToggle={() => {
+              itemName={item.nickname}
+              canMarkPaid={type !== 'card' || String(localAmount).trim() !== '' || Number(amount) > 0}
+              canUndo={Boolean(item.settle_undo)}
+              onMarkPaid={() => {
                 // Use a card bill typed on screen even if it hasn't been saved yet.
                 const typed = String(localAmount).trim()
                 const pending = type === 'card' && !isPaid && typed !== '' && typed !== String(amount || '')
                   ? (parseFloat(typed) || 0)
                   : undefined
-                return onTogglePaid(pending)
+                return onPaymentAction('mark', pending)
+              }}
+              onUndo={() => onPaymentAction('undo')}
+              onStartNext={async () => {
+                if (type === 'card') focusNextBill.current = true
+                const saved = await onPaymentAction('next')
+                if (!saved || saved.paid) focusNextBill.current = false
               }}
             />
 
