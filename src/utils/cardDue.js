@@ -24,6 +24,10 @@ export function cycleValue(key) {
   return year * 12 + month
 }
 
+export function hasOpenedBillCycle(item) {
+  return !item.paid && cycleValue(item.bill_cycle) > cycleValue(item.settled_cycle) && Boolean(item.settled_cycle)
+}
+
 export function getUpcomingDueCycleKey(dueDay, today = new Date()) {
   const day = Number(dueDay)
   if (!day) return null
@@ -64,6 +68,9 @@ export function dueSortKey(item, today = new Date()) {
   if (!item?.due_date) return 1000
   const upcoming = getUpcomingDueCycleKey(item.due_date, today)
   const billedCycle = item.bill_cycle
+  if (hasOpenedBillCycle(item) || (!item.paid && billedCycle && upcoming && cycleValue(billedCycle) > cycleValue(upcoming))) {
+    return daysBetween(today, dueDateInCycle(item.due_date, billedCycle))
+  }
   const unpaid = !item.paid && ((item.bill_amount || item.amount || 0) > 0)
   if (unpaid && billedCycle && upcoming && cycleValue(billedCycle) < cycleValue(upcoming)) {
     return cycleValue(billedCycle) - cycleValue(upcoming)
@@ -134,8 +141,9 @@ export function getCardDueInfo(card, today = new Date()) {
   }
 
   const upcomingKey = getUpcomingDueCycleKey(dueDay, today)
-  const upcomingDate = dueDateInCycle(dueDay, upcomingKey)
   const billed = card.bill_cycle
+  const dueCycle = hasOpenedBillCycle(card) || cycleValue(billed) > cycleValue(upcomingKey) ? billed : upcomingKey
+  const dueDate = dueDateInCycle(dueDay, dueCycle)
   const isOverdue = bill > 0 && billed && upcomingKey && cycleValue(billed) < cycleValue(upcomingKey)
 
   if (isOverdue) {
@@ -152,22 +160,22 @@ export function getCardDueInfo(card, today = new Date()) {
   if (bill <= 0) {
     return {
       status: 'no_bill',
-      date: upcomingDate,
+      date: dueDate,
       daysOverdue: 0,
-      caption: formatDueCaption(upcomingDate),
+      caption: formatDueCaption(dueDate, Math.max(0, daysBetween(dueDate, today))),
     }
   }
 
-  const days = daysUntilDueDay(dueDay, today)
+  const days = daysBetween(today, dueDate)
   let status = 'upcoming'
   if (days === 0) status = 'due_today'
   else if (days > 0 && days <= 3) status = 'due_soon'
 
   return {
     status,
-    date: upcomingDate,
+    date: dueDate,
     daysOverdue: 0,
-    caption: formatDueCaption(upcomingDate),
+    caption: formatDueCaption(dueDate),
   }
 }
 
