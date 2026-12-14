@@ -140,12 +140,14 @@ export async function updateLoan(id, updates, session) {
   })
 }
 
-export async function saveLoanPaymentStatus(session, id, paid) {
+export async function saveLoanPaymentStatus(session, shown, paid) {
   return mutateLoans(session, (loans) => {
-    const current = loans.find(loan => loan.id === id && loan.status !== 'closed')
+    const current = loans.find(loan => loan.id === shown.id && loan.status !== 'closed')
     if (!current) return { loans, result: null }
+    if (current.type === 'Credit Card' || current.dashboard_emi_paid !== shown.dashboard_emi_paid ||
+        current.dashboard_emi_state_id !== shown.dashboard_emi_state_id) return { loans, result: current }
     if (current.dashboard_emi_paid === paid) return { loans, result: current }
-    const next = { ...current, dashboard_emi_paid: paid }
+    const next = { ...current, dashboard_emi_paid: paid, dashboard_emi_state_id: crypto.randomUUID() }
     return { loans: loans.map(loan => loan === current ? next : loan), result: next }
   })
 }

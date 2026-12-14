@@ -4,7 +4,7 @@
 // action. They are run inside the storage layer against the freshest data, so
 // totals and history are never computed from a stale on-screen copy.
 
-import { cycleValue, getUpcomingDueCycleKey, normalizeMonthKey } from './cardDue'
+import { cycleValue, getUpcomingDueCycleKey, hasOpenedBillCycle, monthKey, normalizeMonthKey } from './cardDue'
 
 const num = (v) => Number(v) || 0
 const paise = (value) => {
@@ -19,14 +19,41 @@ const paise = (value) => {
  * overdue bill stays overdue when you correct its amount or the card details.
  * Otherwise the bill is attached to the next upcoming due date.
  */
-export function billCycleFor(card, dueDay = card.due_date, today = new Date()) {
-  const current = normalizeMonthKey(card.bill_cycle)
-  if (!card.paid && num(card.bill_amount) > 0 && current && card.due_date) {
-    const upcoming = getUpcomingDueCycleKey(card.due_date, today)
-    if (upcoming && cycleValue(current) < cycleValue(upcoming)) return current
+export function billCycleFor(item, dueDay = item.due_date, today = new Date()) {
+  const current = normalizeMonthKey(item.bill_cycle)
+  if (dueDay && hasOpenedBillCycle(item)) return current
+  if (!item.paid && current && item.due_date) {
+    const upcoming = getUpcomingDueCycleKey(item.due_date, today)
+    const difference = cycleValue(current) - cycleValue(upcoming)
+    if (upcoming && (difference > 0 || (difference < 0 && num(item.bill_amount ?? item.amount) > 0))) return current
   }
   if (dueDay) return getUpcomingDueCycleKey(dueDay, today)
   return current || null
+}
+
+export function samePaymentState(current, shown) {
+  return Boolean(current.paid) === Boolean(shown.paid) && current.payment_state_id === shown.payment_state_id
+}
+
+/** Open a fresh bill and leave the previous payment in the running total and history. */
+export function startNextBillUpdates(item, type, today = new Date()) {
+  if (!item.paid) return null
+
+  const settledCycle = normalizeMonthKey(item.settled_cycle || item.bill_cycle)
+  let billCycle = getUpcomingDueCycleKey(item.due_date, today)
+  if (billCycle && /^\d{4}-(0[1-9]|1[0-2])$/.test(settledCycle || '')) {
+    const [year, month] = settledCycle.split('-').map(Number)
+    billCycle = monthKey(new Date(year, month, 1))
+  }
+
+  const updates = { paid: false, payment_state_id: crypto.randomUUID(), settle_undo: null, bill_cycle: billCycle }
+  if (settledCycle) updates.settled_cycle = settledCycle
+  if (type === 'card') {
+    updates.bill_amount = 0
+  } else if (!num(item.amount) && item.settle_undo?.prev?.amount != null) {
+    updates.amount = item.settle_undo.prev.amount
+  }
+  return updates
 }
 
 /**
@@ -42,6 +69,7 @@ export function toggleSettledUpdates(item, type, billOverride) {
   const amountField = isCard ? 'bill_amount' : 'amount'
 
   if (!item.paid) {
+    const paymentId = crypto.randomUUID()
     const hasOverride = billOverride !== undefined && billOverride !== null
     const billAmount = hasOverride ? billOverride : item[amountField]
     if (!isCard) {
@@ -52,19 +80,26 @@ export function toggleSettledUpdates(item, type, billOverride) {
       const totalAfter = total / 100
       return {
         paid: true,
+        payment_state_id: paymentId,
+        settled_cycle: billCycleFor(item),
         total_paid: totalAfter,
-        settle_undo: { amount: amountPaid / 100, total_before: totalBefore, total_after: totalAfter },
+        settle_undo: {
+          amount: amountPaid / 100,
+          total_before: totalBefore,
+          total_after: totalAfter,
+          prev: { settled_cycle: item.settled_cycle ?? null },
+        },
       }
     }
 
     const bill = num(billAmount)
     const now = new Date().toISOString()
-    const paymentId = crypto.randomUUID()
 
     const prevCycle = hasOverride ? billCycleFor({ ...item, bill_amount: bill }) : (item.bill_cycle ?? null)
 
     const updates = {
       paid: true,
+      payment_state_id: paymentId,
       total_paid: num(item.total_paid) + bill,
       last_paid_amount: bill,
       last_paid_at: now,
@@ -93,11 +128,12 @@ export function toggleSettledUpdates(item, type, billOverride) {
   const undo = item.settle_undo
   if (!undo) {
     // Settled before undo tracking existed: nothing reliable to reverse.
-    return { paid: false }
+    return { paid: false, payment_state_id: crypto.randomUUID() }
   }
 
   const updates = {
     paid: false,
+    payment_state_id: crypto.randomUUID(),
     settle_undo: null,
     total_paid: Math.max(0, num(item.total_paid) - num(undo.amount)),
   }
@@ -106,9 +142,11 @@ export function toggleSettledUpdates(item, type, billOverride) {
     updates.payment_history = (item.payment_history || []).filter(p => !undo.payment_id || p.id !== undo.payment_id)
     updates.last_paid_amount = undo.prev?.last_paid_amount ?? null
     updates.last_paid_at = undo.prev?.last_paid_at ?? null
-    updates.bill_cycle = undo.prev?.bill_cycle ?? item.bill_cycle ?? null
+    updates.bill_cycle = undo.prev?.bill_cycle ?? item.settled_cycle ?? item.bill_cycle ?? null
     updates.settled_cycle = undo.prev?.settled_cycle ?? null
   } else {
+    updates.bill_cycle = item.settled_cycle ?? item.bill_cycle ?? null
+    updates.settled_cycle = undo.prev?.settled_cycle ?? null
     updates.total_paid = undo.total_before != null && undo.total_after === item.total_paid
       ? undo.total_before
       : Math.max(0, paise(item.total_paid) - paise(undo.amount)) / 100
@@ -156,6 +194,15 @@ export function removePaymentUpdates(card, payment) {
   if (undo && ((undo.payment_id && removed.id === undo.payment_id) || (!removed.id && isLastPaidRecord))) {
     // The settlement's payment is gone; undoing it later must not subtract it again.
     updates.settle_undo = { ...undo, payment_id: null, amount: 0 }
+  } else if (undo?.prev?.last_paid_at && undo.prev.last_paid_at === removed.paid_at) {
+    // Undoing the current settlement must not bring a deleted older payment back.
+    const previous = nextHistory
+      .filter(p => p.id ? p.id !== undo.payment_id : p.paid_at !== card.last_paid_at)
+      .reduce((latest, p) => (!latest || new Date(p.paid_at) > new Date(latest.paid_at) ? p : latest), null)
+    updates.settle_undo = {
+      ...undo,
+      prev: { ...undo.prev, last_paid_amount: previous?.amount ?? null, last_paid_at: previous?.paid_at ?? null },
+    }
   }
   return updates
 }
