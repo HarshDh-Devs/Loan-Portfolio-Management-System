@@ -52,6 +52,22 @@ const clone = (obj) => JSON.parse(JSON.stringify(obj))
 const revOf = (d) => Number(d?._rev) || 0
 const MAX_SAVE_ATTEMPTS = 5
 
+/** Keep unrelated saves and reject edits to fields that changed since the form opened. */
+export function mergeEditedFields(current, original, changes) {
+  const updates = {}
+  for (const [field, value] of Object.entries(changes)) {
+    const submitted = JSON.stringify(value)
+    const before = JSON.stringify(original[field])
+    const latest = JSON.stringify(current[field])
+    if (submitted === before || submitted === latest) continue
+    if (latest !== before) {
+      throw new Error('The same information changed elsewhere. Copy your draft and reopen the editor to review the latest values')
+    }
+    updates[field] = value
+  }
+  return updates
+}
+
 // ── Change notifications (another tab/device changed the data) ───────────────
 
 const _listeners = new Set()
@@ -359,7 +375,9 @@ export function getSettings(session) {
 
 export function saveSettings(session, settings) {
   return mutate(session, (d) => {
-    d.settings = { ...(d.settings || {}), ...settings }
+    const current = d.settings || {}
+    const updates = typeof settings === 'function' ? settings(current) : settings
+    d.settings = { ...current, ...updates }
   })
 }
 
@@ -394,10 +412,14 @@ export function addCustomTracker(session, tracker) {
 /** Update tracker settings (name, columns, flags). Never touches its entries. */
 export function updateCustomTracker(session, id, updates) {
   return mutate(session, (d) => {
-    d.custom_trackers = (d.custom_trackers || []).map(t =>
-      t.id === id ? { ...t, ...updates, id: t.id, entries: t.entries } : t
-    )
-  })
+    const trackers = d.custom_trackers || []
+    const current = trackers.find(t => t.id === id)
+    if (!current) return null
+    const patch = typeof updates === 'function' ? updates(current) : updates
+    const saved = { ...current, ...patch, id: current.id, entries: current.entries }
+    d.custom_trackers = trackers.map(t => t === current ? saved : t)
+    return saved
+  }, { existingOnly: true })
 }
 
 export function deleteCustomTracker(session, id) {
@@ -415,10 +437,11 @@ export function reorderCustomTrackers(session, orderedIds) {
   })
 }
 
-export function addTrackerEntry(session, trackerId, entry) {
+export function addTrackerEntry(session, trackerId, entry, validate) {
   return mutate(session, (d) => {
     const tracker = (d.custom_trackers || []).find(t => t.id === trackerId)
     if (!tracker) return null
+    validate?.(tracker)
     const maxOrder = (tracker.entries || []).reduce((m, e) => Math.max(m, e.sort_order ?? -1), -1)
     const newEntry = {
       values: {},
@@ -430,17 +453,19 @@ export function addTrackerEntry(session, trackerId, entry) {
     }
     tracker.entries = [...(tracker.entries || []), newEntry]
     return newEntry
-  })
+  }, { existingOnly: true })
 }
 
 export function updateTrackerEntry(session, trackerId, entryId, updates) {
   return mutate(session, (d) => {
     const tracker = (d.custom_trackers || []).find(t => t.id === trackerId)
-    if (!tracker) return
-    tracker.entries = (tracker.entries || []).map(e =>
-      e.id === entryId ? { ...e, ...updates, id: e.id } : e
-    )
-  })
+    const current = tracker?.entries?.find(e => e.id === entryId)
+    if (!current) return null
+    const patch = typeof updates === 'function' ? updates(current, tracker) : updates
+    const saved = { ...current, ...patch, id: current.id }
+    tracker.entries = tracker.entries.map(e => e === current ? saved : e)
+    return saved
+  }, { existingOnly: true })
 }
 
 /**
@@ -454,7 +479,7 @@ export function updateTrackerEntryNotes(session, trackerId, entryId, fn) {
     if (!entry) return null
     entry.notes = fn([...(entry.notes || [])])
     return entry.notes
-  })
+  }, { existingOnly: true })
 }
 
 export function deleteTrackerEntry(session, trackerId, entryId) {
