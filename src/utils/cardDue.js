@@ -24,8 +24,13 @@ export function cycleValue(key) {
   return year * 12 + month
 }
 
+export function isCardWithoutBill(item) {
+  const isCard = 'bill_amount' in item || !('amount' in item)
+  return isCard && !(Number(item.bill_amount) > 0)
+}
+
 export function hasOpenedBillCycle(item) {
-  return !item.paid && cycleValue(item.bill_cycle) > cycleValue(item.settled_cycle) && Boolean(item.settled_cycle)
+  return !item.paid && Boolean(item.settled_cycle) && cycleValue(item.bill_cycle) > cycleValue(item.settled_cycle)
 }
 
 export function getUpcomingDueCycleKey(dueDay, today = new Date()) {
@@ -66,6 +71,8 @@ export function daysUntilDueDay(dueDay, today = new Date()) {
 
 export function dueSortKey(item, today = new Date()) {
   if (!item?.due_date) return 1000
+  if (isCardWithoutBill(item)) return daysUntilDueDay(item.due_date, today)
+
   const upcoming = getUpcomingDueCycleKey(item.due_date, today)
   const billedCycle = item.bill_cycle
   if (hasOpenedBillCycle(item) || (!item.paid && billedCycle && upcoming && cycleValue(billedCycle) > cycleValue(upcoming))) {
@@ -108,14 +115,13 @@ export function formatShortDate(date) {
   return date.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
 }
 
-export function formatDueCaption(date, daysOverdue = 0) {
+export function formatDueCaption(date, daysOverdue = 0, today = new Date()) {
   if (!date) return '—'
   const dateStr = formatShortDate(date)
   if (daysOverdue > 0) {
     return `${dateStr} · Overdue by ${daysOverdue} day${daysOverdue === 1 ? '' : 's'}`
   }
-  const today = startOfDay(new Date())
-  const days = Math.round((startOfDay(date) - today) / (1000 * 60 * 60 * 24))
+  const days = daysBetween(today, date)
   if (days === 0) return `${dateStr} · Today`
   if (days === 1) return `${dateStr} · tomorrow`
   if (days > 1) return `${dateStr} · in ${days} days`
@@ -124,11 +130,11 @@ export function formatDueCaption(date, daysOverdue = 0) {
 
 export function getCardDueInfo(card, today = new Date()) {
   const dueDay = Number(card.due_date)
-  const bill = card.bill_amount || 0
+  const bill = Number(card.bill_amount) || 0
 
   if (card.paid) {
     const date = dueDay ? getUpcomingDueDate(dueDay, today) : null
-    return { status: 'settled', date, daysOverdue: 0, caption: date ? formatDueCaption(date) : 'Settled' }
+    return { status: 'settled', date, daysOverdue: 0, caption: date ? formatDueCaption(date, 0, today) : 'Settled' }
   }
 
   if (!dueDay) {
@@ -141,10 +147,15 @@ export function getCardDueInfo(card, today = new Date()) {
   }
 
   const upcomingKey = getUpcomingDueCycleKey(dueDay, today)
+  if (bill <= 0) {
+    const date = dueDateInCycle(dueDay, upcomingKey)
+    return { status: 'no_bill', date, daysOverdue: 0, caption: formatDueCaption(date, 0, today) }
+  }
+
   const billed = card.bill_cycle
-  const dueCycle = hasOpenedBillCycle(card) || cycleValue(billed) > cycleValue(upcomingKey) ? billed : upcomingKey
+  const dueCycle = cycleValue(billed) > cycleValue(upcomingKey) ? billed : upcomingKey
   const dueDate = dueDateInCycle(dueDay, dueCycle)
-  const isOverdue = bill > 0 && billed && upcomingKey && cycleValue(billed) < cycleValue(upcomingKey)
+  const isOverdue = billed && upcomingKey && cycleValue(billed) < cycleValue(upcomingKey)
 
   if (isOverdue) {
     const pastDue = dueDateInCycle(dueDay, billed)
@@ -153,16 +164,7 @@ export function getCardDueInfo(card, today = new Date()) {
       status: 'overdue',
       date: pastDue,
       daysOverdue,
-      caption: formatDueCaption(pastDue, daysOverdue),
-    }
-  }
-
-  if (bill <= 0) {
-    return {
-      status: 'no_bill',
-      date: dueDate,
-      daysOverdue: 0,
-      caption: formatDueCaption(dueDate, Math.max(0, daysBetween(dueDate, today))),
+      caption: formatDueCaption(pastDue, daysOverdue, today),
     }
   }
 
@@ -175,7 +177,7 @@ export function getCardDueInfo(card, today = new Date()) {
     status,
     date: dueDate,
     daysOverdue: 0,
-    caption: formatDueCaption(dueDate),
+    caption: formatDueCaption(dueDate, 0, today),
   }
 }
 

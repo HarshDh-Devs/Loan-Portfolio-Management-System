@@ -4,7 +4,7 @@
 // action. They are run inside the storage layer against the freshest data, so
 // totals and history are never computed from a stale on-screen copy.
 
-import { cycleValue, getUpcomingDueCycleKey, hasOpenedBillCycle, monthKey, normalizeMonthKey } from './cardDue'
+import { cycleValue, getUpcomingDueCycleKey, hasOpenedBillCycle, isCardWithoutBill, monthKey, normalizeMonthKey } from './cardDue'
 
 const num = (v) => Number(v) || 0
 const paise = (value) => {
@@ -22,7 +22,8 @@ const paise = (value) => {
 export function billCycleFor(item, dueDay = item.due_date, today = new Date()) {
   const current = normalizeMonthKey(item.bill_cycle)
   const nextDueCycle = getUpcomingDueCycleKey(dueDay, today)
-  if (nextDueCycle && hasOpenedBillCycle(item, nextDueCycle)) return current
+  if (isCardWithoutBill(item)) return nextDueCycle
+  if (nextDueCycle && hasOpenedBillCycle(item)) return current
   if (!item.paid && current && item.due_date) {
     const upcoming = getUpcomingDueCycleKey(item.due_date, today)
     const difference = cycleValue(current) - cycleValue(upcoming)
@@ -42,12 +43,9 @@ export function startNextBillUpdates(item, type, today = new Date()) {
 
   const settledCycle = normalizeMonthKey(item.settled_cycle || item.bill_cycle)
   let billCycle = getUpcomingDueCycleKey(item.due_date, today)
-  if (billCycle && /^\d{4}-(0[1-9]|1[0-2])$/.test(settledCycle || '')) {
+  if (type !== 'card' && billCycle && /^\d{4}-(0[1-9]|1[0-2])$/.test(settledCycle || '')) {
     const [year, month] = settledCycle.split('-').map(Number)
-    const afterSettlement = monthKey(new Date(year, month, 1))
-    if (type !== 'card' || cycleValue(afterSettlement) > cycleValue(billCycle)) {
-      billCycle = afterSettlement
-    }
+    billCycle = monthKey(new Date(year, month, 1))
   }
 
   const updates = { paid: false, payment_state_id: crypto.randomUUID(), settle_undo: null, bill_cycle: billCycle }
@@ -99,7 +97,7 @@ export function toggleSettledUpdates(item, type, billOverride) {
     const bill = num(billAmount)
     const now = new Date().toISOString()
 
-    const prevCycle = hasOverride ? billCycleFor(item) : (item.bill_cycle ?? null)
+    const prevCycle = billCycleFor(item)
 
     const updates = {
       paid: true,
