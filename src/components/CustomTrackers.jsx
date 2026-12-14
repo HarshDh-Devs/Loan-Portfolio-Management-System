@@ -42,6 +42,7 @@ import {
   deleteTrackerEntry,
   reorderTrackerEntries,
   refreshFinanceData,
+  mergeEditedFields,
 } from '../data/financeStorage'
 
 // ── Main Custom Trackers Section ─────────────────────────────────────────────
@@ -140,12 +141,17 @@ export default function CustomTrackers({ session, trackers, onTrackersChange, da
     await executePersist(() => deleteCustomTracker(session, tracker.id))
   }
 
-  // Rename category
-  const handleSaveCategoryName = async (trackerId, newName) => {
-    if (!newName.trim()) return
-    onTrackersChange((trackers || []).map(t => t.id === trackerId ? { ...t, name: newName.trim() } : t))
-    setRenamingTracker(null)
-    await executePersist(() => updateCustomTracker(session, trackerId, { name: newName.trim() }))
+  const saveTrackerEdit = (tracker, changes) => executePersist(async () => {
+    const saved = await updateCustomTracker(session, tracker.id, changes)
+    if (!saved) throw new Error('This category was removed while you were editing')
+    onTrackersChange(prev => prev.map(t => t.id === saved.id ? saved : t))
+    return saved
+  })
+
+  const handleSaveCategoryName = async (tracker, name) => {
+    if (await saveTrackerEdit(tracker, current => mergeEditedFields(current, tracker, { name }))) {
+      setRenamingTracker(null)
+    }
   }
 
   // Toggle Collapse
@@ -163,47 +169,65 @@ export default function CustomTrackers({ session, trackers, onTrackersChange, da
   }
 
   // Update columns
-  const handleUpdateColumns = async (trackerId, newColumns) => {
-    onTrackersChange((trackers || []).map(t => t.id === trackerId ? { ...t, columns: newColumns } : t))
-    setManagingColumnsTracker(null)
-    await executePersist(() => updateCustomTracker(session, trackerId, { columns: newColumns }))
+  const handleUpdateColumns = async (tracker, columns) => {
+    const saved = await saveTrackerEdit(tracker, current => {
+      const updates = mergeEditedFields(current, tracker, { columns })
+      if (!updates.columns) return updates
+
+      const remainingIds = new Set(columns.map(column => column.id))
+      const removed = (tracker.columns || []).filter(column => !remainingIds.has(column.id))
+      if (removed.length) {
+        const originalEntries = new Map((tracker.entries || []).map(entry => [entry.id, entry]))
+        const receivedValues = (current.entries || []).some(entry => removed.some(({ id }) => {
+          const value = entry.values?.[id]
+          return value != null && value !== '' && value !== originalEntries.get(entry.id)?.values?.[id]
+        }))
+        if (receivedValues) throw new Error('A column you are removing received new values. Reopen Manage Columns to review it')
+      }
+      return updates
+    })
+    if (saved) setManagingColumnsTracker(null)
   }
 
-  // Save entry (create or edit)
-  const handleSaveEntry = async (trackerId, entryData, existingEntryId) => {
-    setEditingEntryTracker(null)
-    if (existingEntryId) {
-      // Edit existing
-      onTrackersChange((trackers || []).map(t => {
-        if (t.id !== trackerId) return t
+  const handleSaveEntry = async ({ tracker, entry }, draft) => {
+    const saved = await executePersist(async () => {
+      const checkColumns = (currentTracker, values) => {
+        for (const id of Object.keys(values)) {
+          const currentColumn = currentTracker.columns?.find(column => column.id === id)
+          const originalColumn = tracker.columns?.find(column => column.id === id)
+          if (!currentColumn || currentColumn.name !== originalColumn?.name || currentColumn.type !== originalColumn?.type) {
+            throw new Error('An edited column changed while this form was open. Copy your draft and reopen the entry')
+          }
+        }
+      }
+
+      let result
+      if (entry) {
+        result = await updateTrackerEntry(session, tracker.id, entry.id, (current, currentTracker) => {
+          const values = mergeEditedFields(current.values || {}, entry.values || {}, draft.values)
+          checkColumns(currentTracker, values)
+          const updates = mergeEditedFields({ notes: current.notes || [] }, { notes: entry.notes || [] }, { notes: draft.notes })
+          if (Object.keys(values).length) updates.values = { ...current.values, ...values }
+          return updates
+        })
+      } else {
+        result = await addTrackerEntry(session, tracker.id, draft, current => checkColumns(current, draft.values))
+      }
+      if (!result) throw new Error('This entry or category was removed while you were editing')
+
+      onTrackersChange(prev => prev.map(t => {
+        if (t.id !== tracker.id) return t
+        const entries = t.entries || []
         return {
           ...t,
-          entries: (t.entries || []).map(e => e.id === existingEntryId ? { ...e, ...entryData } : e),
+          entries: entries.some(e => e.id === result.id)
+            ? entries.map(e => e.id === result.id ? result : e)
+            : [...entries, result],
         }
       }))
-      await executePersist(() => updateTrackerEntry(session, trackerId, existingEntryId, entryData))
-    } else {
-      // Add new
-      await executePersist(async () => {
-        const created = await addTrackerEntry(session, trackerId, entryData)
-        if (created) {
-          onTrackersChange(prev => {
-            const list = Array.isArray(prev) ? prev : (trackers || [])
-            return list.map(t => {
-              if (t.id !== trackerId) return t
-              const currentEntries = t.entries || []
-              if (currentEntries.some(e => e.id === created.id)) {
-                return t
-              }
-              return {
-                ...t,
-                entries: [...currentEntries, created],
-              }
-            })
-          })
-        }
-      })
-    }
+      return result
+    })
+    if (saved) setEditingEntryTracker(null)
   }
 
   // Delete entry
@@ -219,41 +243,24 @@ export default function CustomTrackers({ session, trackers, onTrackersChange, da
     await executePersist(() => deleteTrackerEntry(session, trackerId, entryId))
   }
 
-  // Add a note to an entry
-  const handleAddNote = async (trackerId, entry, newNoteText) => {
-    if (!newNoteText.trim()) return
-    const updatedNotes = [...(entry.notes || []), newNoteText.trim()]
-    onTrackersChange((trackers || []).map(t => {
-      if (t.id !== trackerId) return t
-      return {
-        ...t,
-        entries: (t.entries || []).map(e => e.id === entry.id ? { ...e, notes: updatedNotes } : e),
-      }
-    }))
-    await executePersist(() =>
-      updateTrackerEntryNotes(session, trackerId, entry.id, (saved) => [...saved, newNoteText.trim()])
-    )
-  }
+  const saveEntryNotes = (trackerId, entryId, update) => executePersist(async () => {
+    const notes = await updateTrackerEntryNotes(session, trackerId, entryId, update)
+    if (!notes) throw new Error('This entry was removed while you were editing')
+    onTrackersChange(prev => prev.map(t => t.id === trackerId ? {
+      ...t,
+      entries: (t.entries || []).map(e => e.id === entryId ? { ...e, notes } : e),
+    } : t))
+    return notes
+  })
 
-  // Remove a note from an entry
-  const handleRemoveNote = async (trackerId, entry, noteIndex) => {
-    const noteText = (entry.notes || [])[noteIndex]
-    const updatedNotes = (entry.notes || []).filter((_, i) => i !== noteIndex)
-    onTrackersChange((trackers || []).map(t => {
-      if (t.id !== trackerId) return t
-      return {
-        ...t,
-        entries: (t.entries || []).map(e => e.id === entry.id ? { ...e, notes: updatedNotes } : e),
-      }
-    }))
-    // Remove this note by its text from the latest saved list (an index from a
-    // stale screen could point at a different note).
-    await executePersist(() =>
-      updateTrackerEntryNotes(session, trackerId, entry.id, (saved) => {
-        const at = saved.indexOf(noteText)
-        return at < 0 ? saved : saved.filter((_, i) => i !== at)
-      })
-    )
+  const handleAddNote = (trackerId, entry, text) =>
+    saveEntryNotes(trackerId, entry.id, saved => [...saved, text])
+
+  const handleRemoveNote = (trackerId, entry, index) => {
+    const original = entry.notes || []
+    const notes = original.filter((_, i) => i !== index)
+    return saveEntryNotes(trackerId, entry.id, saved =>
+      mergeEditedFields({ notes: saved }, { notes: original }, { notes }).notes ?? saved)
   }
 
   // Drag reorder entries
@@ -381,7 +388,8 @@ export default function CustomTrackers({ session, trackers, onTrackersChange, da
         <RenameModal
           tracker={renamingTracker}
           onClose={() => setRenamingTracker(null)}
-          onSave={(newName) => handleSaveCategoryName(renamingTracker.id, newName)}
+          saving={saveStatus === 'saving'}
+          onSave={(newName) => handleSaveCategoryName(renamingTracker, newName)}
         />
       )}
 
@@ -390,7 +398,8 @@ export default function CustomTrackers({ session, trackers, onTrackersChange, da
         <ManageColumnsModal
           tracker={managingColumnsTracker}
           onClose={() => setManagingColumnsTracker(null)}
-          onSaveColumns={(cols) => handleUpdateColumns(managingColumnsTracker.id, cols)}
+          saving={saveStatus === 'saving'}
+          onSaveColumns={(cols) => handleUpdateColumns(managingColumnsTracker, cols)}
         />
       )}
 
@@ -400,7 +409,7 @@ export default function CustomTrackers({ session, trackers, onTrackersChange, da
           tracker={editingEntryTracker.tracker}
           entry={editingEntryTracker.entry}
           onClose={() => setEditingEntryTracker(null)}
-          onSave={(data) => handleSaveEntry(editingEntryTracker.tracker.id, data, editingEntryTracker.entry?.id)}
+          onSave={(data) => handleSaveEntry(editingEntryTracker, data)}
         />
       )}
     </section>
@@ -696,6 +705,7 @@ function CategoryCard({
 function SortableEntryRow({ entry, columns, onEdit, onDelete, onAddNote, onRemoveNote }) {
   const [showAddNoteInput, setShowAddNoteInput] = useState(false)
   const [newNote, setNewNote] = useState('')
+  const [savingNote, setSavingNote] = useState(false)
 
   const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
     id: entry.id,
@@ -709,12 +719,15 @@ function SortableEntryRow({ entry, columns, onEdit, onDelete, onAddNote, onRemov
     opacity: isDragging ? 0.3 : 1,
   }
 
-  const handleSaveNote = () => {
-    if (newNote.trim()) {
-      onAddNote(newNote.trim())
+  const handleSaveNote = async () => {
+    const text = newNote.trim()
+    if (savingNote || !text) return
+    setSavingNote(true)
+    if (await onAddNote(text)) {
       setNewNote('')
       setShowAddNoteInput(false)
     }
+    setSavingNote(false)
   }
 
   return (
@@ -776,6 +789,7 @@ function SortableEntryRow({ entry, columns, onEdit, onDelete, onAddNote, onRemov
                 type="text"
                 autoFocus
                 value={newNote}
+                disabled={savingNote}
                 onChange={e => setNewNote(e.target.value)}
                 onKeyDown={e => {
                   if (e.key === 'Enter') handleSaveNote()
@@ -786,6 +800,7 @@ function SortableEntryRow({ entry, columns, onEdit, onDelete, onAddNote, onRemov
               />
               <button
                 onClick={handleSaveNote}
+                disabled={savingNote}
                 className="text-[9px] font-bold text-emerald-600 uppercase tracking-widest"
               >
                 ✓
@@ -965,7 +980,7 @@ function AddCategoryModal({ onClose, onCreate }) {
   )
 }
 
-function RenameModal({ tracker, onClose, onSave }) {
+function RenameModal({ tracker, onClose, onSave, saving }) {
   const [name, setName] = useState(tracker.name || '')
 
   return (
@@ -983,12 +998,14 @@ function RenameModal({ tracker, onClose, onSave }) {
           <button
             type="button"
             onClick={onClose}
+            disabled={saving}
             className="px-3 py-1.5 text-xs font-bold text-slate-500 hover:text-slate-700"
           >
             Cancel
           </button>
           <button
             type="button"
+            disabled={saving}
             onClick={() => {
               if (!name.trim()) return alert('Category name cannot be empty')
               onSave(name.trim())
@@ -1003,7 +1020,7 @@ function RenameModal({ tracker, onClose, onSave }) {
   )
 }
 
-function ManageColumnsModal({ tracker, onClose, onSaveColumns }) {
+function ManageColumnsModal({ tracker, onClose, onSaveColumns, saving }) {
   const [columns, setColumns] = useState([...(tracker.columns || [])])
   const [newColName, setNewColName] = useState('')
   const [newColType, setNewColType] = useState('text')
@@ -1076,7 +1093,7 @@ function ManageColumnsModal({ tracker, onClose, onSaveColumns }) {
               Renaming or reordering columns preserves existing entry values
             </p>
           </div>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600">✕</button>
+          <button onClick={onClose} disabled={saving} className="text-gray-400 hover:text-gray-600">✕</button>
         </div>
 
         <div className="p-6 space-y-5 overflow-y-auto flex-1">
@@ -1168,12 +1185,14 @@ function ManageColumnsModal({ tracker, onClose, onSaveColumns }) {
           <button
             type="button"
             onClick={onClose}
+            disabled={saving}
             className="px-4 py-2 text-xs font-bold text-slate-500 hover:text-slate-700"
           >
             Cancel
           </button>
           <button
             type="button"
+            disabled={saving}
             onClick={() => {
               const cleaned = columns.map(c => ({
                 ...c,
@@ -1220,14 +1239,16 @@ function EntryModal({ tracker, entry, onClose, onSave }) {
     setNotes(prev => prev.filter((_, i) => i !== idx))
   }
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault()
     if (isSubmitting) return
     setIsSubmitting(true)
-    onSave({
-      values,
-      notes,
-    })
+    try {
+      const pendingNote = newNoteInput.trim()
+      await onSave({ values, notes: pendingNote ? [...notes, pendingNote] : notes })
+    } finally {
+      setIsSubmitting(false)
+    }
   }
 
   return (
@@ -1237,7 +1258,7 @@ function EntryModal({ tracker, entry, onClose, onSave }) {
           <h3 className="text-sm font-bold text-gray-900 uppercase tracking-widest">
             {isEdit ? 'Edit Entry' : `Add Entry — ${tracker.name}`}
           </h3>
-          <button onClick={onClose} className="text-gray-400 hover:text-gray-600">✕</button>
+          <button onClick={onClose} disabled={isSubmitting} className="text-gray-400 hover:text-gray-600">✕</button>
         </div>
 
         <form onSubmit={handleSubmit} className="p-6 space-y-4 overflow-y-auto flex-1">
