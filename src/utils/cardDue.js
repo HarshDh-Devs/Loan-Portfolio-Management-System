@@ -29,6 +29,19 @@ export function isCardWithoutBill(item) {
   return isCard && !(Number(item.bill_amount) > 0)
 }
 
+/**
+ * A card whose current cycle was closed with nothing to pay (a nil statement,
+ * or a credit balance). Nothing was paid, so no payment was recorded.
+ */
+export function isNilSettled(card) {
+  return Boolean(card?.paid && card.settle_undo?.nil)
+}
+
+/** The amount a card bill adds to "bills to pay": a credit balance counts as 0. */
+export function payableBill(card) {
+  return card?.paid ? 0 : Math.max(0, Number(card?.bill_amount) || 0)
+}
+
 export function hasOpenedBillCycle(item) {
   return !item.paid && Boolean(item.settled_cycle) && cycleValue(item.bill_cycle) > cycleValue(item.settled_cycle)
 }
@@ -110,6 +123,31 @@ export function daysBetween(a, b) {
   return Math.round((startOfDay(b) - startOfDay(a)) / (1000 * 60 * 60 * 24))
 }
 
+const dayInMonth = (year, monthIndex, day) => new Date(year, monthIndex, Math.min(day, lastDayOfMonth(year, monthIndex)))
+
+/**
+ * Days you get to pay after a statement: from the statement date to the first
+ * due date after it, which can fall in the next month.
+ * e.g. statement on the 25th, due on the 15th → about 20 days (not 10).
+ * Measured on the most recent statement, so real month lengths are used.
+ * Returns null unless both days are whole numbers from 1 to 31.
+ */
+export function statementToDueDays(statementDay, dueDay, today = new Date()) {
+  const statement = Number(statementDay)
+  const due = Number(dueDay)
+  const isDay = (d) => Number.isInteger(d) && d >= 1 && d <= 31
+  if (!isDay(statement) || !isDay(due)) return null
+
+  const t = startOfDay(today)
+  let statementDate = dayInMonth(t.getFullYear(), t.getMonth(), statement)
+  if (statementDate > t) statementDate = dayInMonth(t.getFullYear(), t.getMonth() - 1, statement)
+
+  let dueDate = dayInMonth(statementDate.getFullYear(), statementDate.getMonth(), due)
+  if (dueDate <= statementDate) dueDate = dayInMonth(statementDate.getFullYear(), statementDate.getMonth() + 1, due)
+
+  return daysBetween(statementDate, dueDate)
+}
+
 export function formatShortDate(date) {
   if (!date) return ''
   return date.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
@@ -134,7 +172,13 @@ export function getCardDueInfo(card, today = new Date()) {
 
   if (card.paid) {
     const date = dueDay ? getUpcomingDueDate(dueDay, today) : null
-    return { status: 'settled', date, daysOverdue: 0, caption: date ? formatDueCaption(date, 0, today) : 'Settled' }
+    const nil = isNilSettled(card)
+    return {
+      status: nil ? 'nil_bill' : 'settled',
+      date,
+      daysOverdue: 0,
+      caption: date ? formatDueCaption(date, 0, today) : (nil ? 'Nil bill' : 'Settled'),
+    }
   }
 
   if (!dueDay) {
@@ -183,6 +227,7 @@ export function getCardDueInfo(card, today = new Date()) {
 
 export const CARD_STATUS = {
   settled: { label: 'Settled', className: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
+  nil_bill: { label: 'Nil bill', className: 'bg-slate-50 text-slate-600 border-slate-200' },
   overdue: { label: 'Overdue', className: 'bg-rose-50 text-rose-700 border-rose-200' },
   due_today: { label: 'Due today', className: 'bg-amber-50 text-amber-800 border-amber-200' },
   due_soon: { label: 'Due soon', className: 'bg-orange-50 text-orange-700 border-orange-200' },
