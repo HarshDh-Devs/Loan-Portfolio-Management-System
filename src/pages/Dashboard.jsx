@@ -1300,7 +1300,7 @@ function PaymentActions({
   return (
     <div className="flex items-center gap-1.5">
       {nil ? (
-        <span className="px-2 py-1 text-xs font-semibold rounded-full border border-slate-200 bg-slate-50 text-slate-600 whitespace-nowrap">Nil bill ✓</span>
+        <span className="px-2 py-1 text-xs font-semibold rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 whitespace-nowrap">No bill ✓</span>
       ) : (
         <span className="px-2 py-1 text-xs font-semibold rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 whitespace-nowrap">Settled ✓</span>
       )}
@@ -1344,7 +1344,9 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
   const isPaid = item.paid
   const billInput = useRef(null)
   const focusNextBill = useRef(false)
-  const showLastPaid = type === 'card' && isPaid && item.last_paid_at
+  // A month closed with no bill shows a NO BILL tag instead of last month's payment.
+  const showNoBill = type === 'card' && isNilSettled(item)
+  const showLastPaid = type === 'card' && isPaid && !showNoBill && item.last_paid_at
 
   // Local state for the inputs to prevent typing lag
   const [billDraft, setBillDraft] = useState(null)
@@ -1515,7 +1517,11 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
 
         {/* 4. Amount (or last payment once settled) */}
         <Stat label={showLastPaid ? 'Last paid' : 'Amount'} className="min-w-[110px] lg:min-w-0">
-          {showLastPaid ? (
+          {showNoBill ? (
+            <span className="inline-block w-fit text-[10px] font-bold uppercase tracking-wider px-2 py-px rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 whitespace-nowrap">
+              No bill
+            </span>
+          ) : showLastPaid ? (
             <>
               <span className="font-semibold text-gray-900 tabular-nums">{formatINR(item.last_paid_amount || 0)}</span>
               <span className="block text-[11px] text-slate-500 truncate" title={formatDateTime(item.last_paid_at)}>
