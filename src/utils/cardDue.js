@@ -177,7 +177,7 @@ export function getCardDueInfo(card, today = new Date()) {
       status: nil ? 'nil_bill' : 'settled',
       date,
       daysOverdue: 0,
-      caption: date ? formatDueCaption(date, 0, today) : (nil ? 'Nil bill' : 'Settled'),
+      caption: date ? formatDueCaption(date, 0, today) : (nil ? 'No bill' : 'Settled'),
     }
   }
 
@@ -227,7 +227,7 @@ export function getCardDueInfo(card, today = new Date()) {
 
 export const CARD_STATUS = {
   settled: { label: 'Settled', className: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
-  nil_bill: { label: 'Nil bill', className: 'bg-slate-50 text-slate-600 border-slate-200' },
+  nil_bill: { label: 'No bill', className: 'bg-emerald-50 text-emerald-700 border-emerald-200' },
   overdue: { label: 'Overdue', className: 'bg-rose-50 text-rose-700 border-rose-200' },
   due_today: { label: 'Due today', className: 'bg-amber-50 text-amber-800 border-amber-200' },
   due_soon: { label: 'Due soon', className: 'bg-orange-50 text-orange-700 border-orange-200' },
@@ -239,7 +239,7 @@ export function cardRowClass(status) {
   if (status === 'overdue') return 'border-rose-200 bg-rose-50/30'
   if (status === 'due_today') return 'border-amber-200 bg-amber-50/40'
   if (status === 'due_soon') return 'border-orange-200'
-  if (status === 'settled') return 'border-emerald-100'
+  if (status === 'settled' || status === 'nil_bill') return 'border-emerald-100'
   return 'border-gray-200'
 }
 
