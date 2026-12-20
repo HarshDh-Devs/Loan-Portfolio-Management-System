@@ -38,7 +38,10 @@ import {
   getCardDueInfo,
   getFeeWaiverInfo,
   getUpcomingDueDate,
+  isNilSettled,
   monthKey,
+  payableBill,
+  statementToDueDays,
 } from '../utils/cardDue'
 import { getCardBank, BANK_LIST } from '../utils/bankBrands'
 import CustomTrackers from '../components/CustomTrackers'
@@ -97,6 +100,11 @@ function applyMaintenance(d) {
 export default function Dashboard({ session }) {
   const navigate = useNavigate()
   const [loading, setLoading] = useState(true)
+  // Set when the saved data could not be read. The page then shows an error
+  // with Retry instead of empty sections and ₹0 totals that look real.
+  const [loadError, setLoadError] = useState(null)
+  const [loadAttempt, setLoadAttempt] = useState(0)
+  const loadFailed = useRef(false)
   const [balance, setBalance] = useState(0)
   const [saveError, setSaveError] = useState(null)
   const [balanceAtOpen, setBalanceAtOpen] = useState(null)
@@ -114,13 +122,13 @@ export default function Dashboard({ session }) {
   const [subscriptionSort, setSubscriptionSort] = useState('none')
   const [expenseSort, setExpenseSort] = useState('none')
   const [activeCardId, setActiveCardId] = useState(null)
-  const [editingCard, setEditingCard] = useState(null)
+  const [editing, setEditing] = useState(null) // { type: 'card' | 'subscription' | 'expense', item }
 
   const [showModal, setShowModal] = useState(null) // 'card', 'subscription', 'emi', 'expense'
 
   // Credit Card Utilization aggregate
   const totalCreditLimit = cards.reduce((sum, c) => sum + (Number(c.credit_limit) || 0), 0)
-  const creditCardBillsPaise = cards.reduce((sum, c) => sum + (c.paid ? 0 : toPaise(c.bill_amount)), 0)
+  const creditCardBillsPaise = cards.reduce((sum, c) => sum + toPaise(payableBill(c)), 0)
   const totalCreditUsed = creditCardBillsPaise / 100
   const totalUtilization = totalCreditLimit > 0 ? Math.min(100, Math.round((totalCreditUsed / totalCreditLimit) * 100)) : null
   const [darkMode, setDarkMode] = useState(readDashboardDark)
@@ -151,7 +159,15 @@ export default function Dashboard({ session }) {
     setLegacyPaidLoanIds(new Set(d.settings?.paid_loan_ids || []))
   }
 
+  const retryLoad = () => {
+    setLoading(true)
+    setLoadError(null)
+    setLoadAttempt(n => n + 1)
+  }
+
   useEffect(() => {
+    let cancelled = false  // a newer load (sign-in, retry) replaces this one
+
     async function loadData() {
       try {
         const [loaded, l] = await Promise.all([
@@ -161,33 +177,53 @@ export default function Dashboard({ session }) {
 
         // Data repairs run inside the storage layer against the
         // latest saved data, and are idempotent (safe if two devices open at once).
+        // If saving a repair fails, show the repaired copy anyway: the data
+        // itself loaded fine, and the repair is saved on a later load.
         let finData = loaded
-        if (applyMaintenance(structuredClone(loaded))) {
-          finData = await patchFinanceData(session, (d) => { applyMaintenance(d) })
+        const repaired = structuredClone(loaded)
+        if (applyMaintenance(repaired)) {
+          try {
+            finData = await patchFinanceData(session, (d) => { applyMaintenance(d) })
+          } catch (err) {
+            console.warn('Could not save data upkeep; it will be retried on the next load:', err)
+            finData = repaired
+          }
         }
 
+        if (cancelled) return
+        loadFailed.current = false
         applySnapshot(finData)
         setLoans(l)
       } catch (err) {
+        if (cancelled) return
         console.error('Failed to load dashboard data:', err)
+        loadFailed.current = true
+        setLoadError(err?.message || 'Unknown error')
       } finally {
-        setLoading(false)
+        if (!cancelled) setLoading(false)
       }
     }
     loadData()
-  }, [session])
+    return () => { cancelled = true }
+  }, [session, loadAttempt])
 
   // Keep this tab in sync with changes saved from another tab or device.
   useEffect(() => {
     const unsubscribe = onFinanceDataChanged(applySnapshot)
     const refresh = () => {
-      if (document.visibilityState === 'visible') {
-        refreshFinanceData(session).catch(err => console.warn('Refresh failed:', err))
-        const version = ++loanRefreshVersion.current
-        getActiveLoans(session).then(saved => {
-          if (version === loanRefreshVersion.current) setLoans(saved)
-        }).catch(err => console.warn('Loan refresh failed:', err))
+      if (document.visibilityState !== 'visible') return
+      // The first load failed: coming back to the tab retries it in full.
+      if (loadFailed.current) {
+        setLoading(true)
+        setLoadError(null)
+        setLoadAttempt(n => n + 1)
+        return
       }
+      refreshFinanceData(session).catch(err => console.warn('Refresh failed:', err))
+      const version = ++loanRefreshVersion.current
+      getActiveLoans(session).then(saved => {
+        if (version === loanRefreshVersion.current) setLoans(saved)
+      }).catch(err => console.warn('Loan refresh failed:', err))
     }
     document.addEventListener('visibilitychange', refresh)
     window.addEventListener('focus', refresh)
@@ -280,8 +316,10 @@ export default function Dashboard({ session }) {
     return Boolean(saved)
   }
 
-  const handleSaveEditedCard = async (changes) => {
-    if (editingCard && await saveDetails('card', editingCard, changes)) setEditingCard(null)
+  // Saves only the fields changed in the edit form, against the latest saved
+  // item; a field also changed elsewhere since the form opened is refused.
+  const handleSaveEdit = async (changes) => {
+    if (editing && await saveDetails(editing.type, editing.item, changes)) setEditing(null)
   }
 
   const handleSaveBalance = async () => {
@@ -384,6 +422,31 @@ export default function Dashboard({ session }) {
         <Navbar session={session} activePage="Dashboard" darkMode={darkMode} onToggleDarkMode={toggleDarkMode} />
         <div className="flex items-center justify-center py-20">
           <div className="w-6 h-6 border-2 border-indigo-500 border-t-transparent rounded-full animate-spin" />
+        </div>
+      </div>
+    )
+  }
+
+  if (loadError) {
+    return (
+      <div className={`dashboard-shell min-h-screen ${darkMode ? 'dashboard-shell--dark' : 'bg-gray-50'}`}>
+        <Navbar session={session} activePage="Dashboard" darkMode={darkMode} onToggleDarkMode={toggleDarkMode} />
+        <div className="max-w-md mx-auto px-6 py-20">
+          <div role="alert" className="bg-white border border-rose-200 rounded-xl p-6 text-center">
+            <p className="text-base font-semibold text-gray-900">Couldn&apos;t load your dashboard</p>
+            <p className="text-sm text-slate-600 mt-2">
+              Your saved data is safe. Nothing was changed. This is usually a connection problem,
+              so check your internet and try again.
+            </p>
+            <p className="text-xs text-slate-400 mt-3 break-words">Details: {loadError}</p>
+            <button
+              type="button"
+              onClick={retryLoad}
+              className="mt-5 h-9 px-4 text-sm font-semibold text-white bg-indigo-600 hover:bg-indigo-700 rounded-lg transition-colors"
+            >
+              Try again
+            </button>
+          </div>
         </div>
       </div>
     )
@@ -586,7 +649,7 @@ export default function Dashboard({ session }) {
                       onUpdateTotalPaid={(original, val, since) => updateTotalPaid('card', original, val, since)}
                       onUpdateNotes={(original, val) => updateNotes('card', original, val)}
                       onUpdateDueDate={(original, val) => updateDueDate('card', original, val)}
-                      onEdit={() => setEditingCard(card)}
+                      onEdit={() => setEditing({ type: 'card', item: card })}
                       onDeletePayment={handleDeletePayment}
                     />
                   ))}
@@ -670,11 +733,11 @@ export default function Dashboard({ session }) {
                 const isCcEmi = loan.type === 'Credit Card'
                 const isPaid = isLoanPaid(loan)
                 return (
-                  <div key={loan.id} className={`bg-white border border-gray-200 rounded-xl py-3 pl-4 pr-4 sm:pl-5 sm:pr-5 flex flex-wrap lg:flex-nowrap items-center gap-3 lg:gap-6 transition-all ${ROW_GRID}`}>
+                  <div key={loan.id} className={`bg-white border border-gray-200 rounded-xl py-3 pl-4 pr-4 sm:pl-5 sm:pr-5 flex flex-wrap items-center gap-3 transition-all ${ROW_GRID}`}>
                     {/* Empty handle slot so loan columns line up with the card list */}
-                    <span className="hidden xl:block" aria-hidden />
+                    <span className="hidden lg:block" aria-hidden />
 
-                    <div className="flex flex-col w-[200px] shrink-0 xl:w-auto xl:min-w-0">
+                    <div className="flex flex-col w-[200px] shrink-0 lg:w-auto lg:min-w-0">
                       <span className="text-sm font-semibold text-gray-900 truncate" title={loan.nickname}>{loan.nickname}</span>
                       <div className="flex items-center gap-1.5 mt-1">
                         {isCcEmi ? (
@@ -690,14 +753,14 @@ export default function Dashboard({ session }) {
                       </div>
                     </div>
 
-                    <Stat label="Next due" className="min-w-[170px] xl:min-w-0">
+                    <Stat label="Next due" className="min-w-[170px] lg:min-w-0">
                       <DueValue
                         caption={nextEmi && !isNaN(nextEmi) ? formatDueCaption(nextEmi) : '—'}
                         tone={dueUrgencyTone(nextEmi && !isNaN(nextEmi) ? nextEmi : null)}
                       />
                     </Stat>
 
-                    <Stat label="EMI" className="min-w-[110px] xl:min-w-0">
+                    <Stat label="EMI" className="min-w-[110px] lg:min-w-0">
                       {(loan.emiAmount || 0) > 0 ? (
                         <span className="font-semibold text-gray-900 tabular-nums">{formatINR(Math.round(loan.emiAmount))}</span>
                       ) : (
@@ -705,7 +768,7 @@ export default function Dashboard({ session }) {
                       )}
                     </Stat>
 
-                    <Stat label="Term" className="min-w-[160px] xl:min-w-0 xl:col-span-2">
+                    <Stat label="Term" className="min-w-[160px] lg:min-w-0 xl:col-span-2">
                       <span className="flex items-center gap-2.5">
                         <span className="h-1.5 flex-1 max-w-[180px] rounded-full bg-slate-100 overflow-hidden">
                           <span
@@ -719,7 +782,7 @@ export default function Dashboard({ session }) {
                       </span>
                     </Stat>
 
-                    <div className="flex-1 xl:flex-none flex items-center gap-2 justify-end">
+                    <div className="flex-1 lg:flex-none flex items-center gap-2 justify-end">
                       {!isCcEmi && (
                         <PaymentActions
                           paid={isPaid}
@@ -784,6 +847,7 @@ export default function Dashboard({ session }) {
                   onUpdateTotalPaid={(original, val, since) => updateTotalPaid('subscription', original, val, since)}
                   onUpdateNotes={(original, val) => updateNotes('subscription', original, val)}
                   onUpdateDueDate={(original, val) => updateDueDate('subscription', original, val)}
+                  onEdit={() => setEditing({ type: 'subscription', item: sub })}
                 />
               ))}
           </div>
@@ -830,6 +894,7 @@ export default function Dashboard({ session }) {
                   onUpdateTotalPaid={(original, val, since) => updateTotalPaid('expense', original, val, since)}
                   onUpdateNotes={(original, val) => updateNotes('expense', original, val)}
                   onUpdateDueDate={(original, val) => updateDueDate('expense', original, val)}
+                  onEdit={() => setEditing({ type: 'expense', item: exp })}
                 />
               ))}
           </div>
@@ -865,12 +930,13 @@ export default function Dashboard({ session }) {
           })}
         />
       )}
-      {editingCard && (
+      {editing && (
         <AddModal
-          type="card"
-          editItem={editingCard}
-          onClose={() => setEditingCard(null)}
-          onAdd={handleSaveEditedCard}
+          key={editing.item.id}
+          type={editing.type}
+          editItem={editing.item}
+          onClose={() => setEditing(null)}
+          onAdd={handleSaveEdit}
         />
       )}
     </div>
@@ -1138,13 +1204,19 @@ function SortableItemCard({ card, disabled, ...itemProps }) {
   )
 }
 
-// Shared column grid for card, subscription, expense and loan rows (xl and up), so
-// every list on the dashboard lines up. Below xl the rows fall back to wrapping flex.
-// Columns: handle | name | due | amount | waiver | utilization | actions.
-// Sized to fit the 1152px (max-w-6xl) section width.
-// The actions column is fixed width so optional buttons (Save) never shift the others.
+// Shared column grid for card, subscription, expense and loan rows, so every
+// list on the dashboard lines up. Below lg the rows fall back to wrapping flex.
+//   lg (1024–1279px): handle | name | due | amount | utilization | actions
+//                     (the waiver column is hidden at this width)
+//   xl (1280px+):     handle | name | due | amount | waiver | utilization | actions
+// Text columns may shrink (long text truncates, full text in a tooltip), so the
+// row never runs past its edge. The actions column is fixed and fits the widest
+// set of buttons (a typed card bill: Save + bill box + Mark paid + delete, 286px),
+// so optional buttons never shift the other columns or get cut off.
 const ROW_GRID =
-  'xl:grid xl:grid-cols-[32px_minmax(150px,1.5fr)_minmax(156px,1.1fr)_minmax(100px,0.8fr)_minmax(120px,0.9fr)_minmax(100px,0.7fr)_308px] xl:gap-x-4'
+  'lg:grid lg:gap-x-4 ' +
+  'lg:grid-cols-[32px_minmax(120px,1.3fr)_minmax(140px,1.1fr)_minmax(90px,0.8fr)_minmax(84px,0.7fr)_300px] ' +
+  'xl:grid-cols-[32px_minmax(150px,1.5fr)_minmax(156px,1.1fr)_minmax(100px,0.8fr)_minmax(120px,0.9fr)_minmax(100px,0.7fr)_308px]'
 
 // "2026-09" → "Sep 2026"
 function formatMonthKey(key) {
@@ -1165,7 +1237,7 @@ function Stat({ label, children, display = 'flex', className = '' }) {
 
 // Color for the relative part of a due date: red overdue, amber today, orange within 3 days.
 function dueUrgencyTone(date, status) {
-  if (status === 'settled') return 'text-gray-400'
+  if (status === 'settled' || status === 'nil_bill') return 'text-gray-400'
   if (status === 'overdue') return 'text-rose-600'
   if (!date) return 'text-gray-400'
   const days = daysBetween(new Date(), date)
@@ -1188,6 +1260,7 @@ function DueValue({ caption, tone }) {
 
 function PaymentActions({
   paid, onToggle, onMarkPaid, onStartNext, onUndo, itemName, canMarkPaid = true, canUndo = true,
+  markLabel = 'Mark paid', markTitle, nil = false,
 }) {
   const [saving, setSaving] = useState(false)
   const menuId = useId()
@@ -1209,10 +1282,10 @@ function PaymentActions({
         type="button"
         onClick={() => run(onToggle ?? onMarkPaid)}
         disabled={saving || !canMarkPaid}
-        title={paid ? 'Mark EMI as unpaid' : undefined}
+        title={paid ? 'Mark EMI as unpaid' : markTitle}
         className={paid ? 'h-8 px-3.5 text-xs font-semibold rounded-lg border border-emerald-200 bg-emerald-50 text-emerald-700 hover:bg-emerald-100 whitespace-nowrap disabled:opacity-60' : buttonClass}
       >
-        {paid ? 'Settled ✓' : 'Mark paid'}
+        {paid ? 'Settled ✓' : markLabel}
       </button>
     )
   }
@@ -1226,7 +1299,11 @@ function PaymentActions({
 
   return (
     <div className="flex items-center gap-1.5">
-      <span className="px-2 py-1 text-xs font-semibold rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 whitespace-nowrap">Settled ✓</span>
+      {nil ? (
+        <span className="px-2 py-1 text-xs font-semibold rounded-full border border-slate-200 bg-slate-50 text-slate-600 whitespace-nowrap">Nil bill ✓</span>
+      ) : (
+        <span className="px-2 py-1 text-xs font-semibold rounded-full border border-emerald-200 bg-emerald-50 text-emerald-700 whitespace-nowrap">Settled ✓</span>
+      )}
       <button type="button" onClick={() => run(onStartNext)} disabled={saving} className={buttonClass}>
         Start next bill
       </button>
@@ -1286,11 +1363,12 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
 
   // Credit limit utilization for this card
   const creditLimit = Number(item.credit_limit) || 0
-  const creditUsed = type === 'card' && !item.paid ? (item.bill_amount || 0) : 0
+  const creditUsed = type === 'card' ? payableBill(item) : 0
   const utilPct = creditLimit > 0 ? Math.min(100, Math.round((creditUsed / creditLimit) * 100)) : null
 
   // Statement date info
   const statementDay = type === 'card' ? (Number(item.statement_date) || 0) : 0
+  const statementGapDays = type === 'card' ? statementToDueDays(item.statement_date, item.due_date) : null
   const bankMeta = type === 'card' ? getCardBank(item) : null
   const dueLabel = type === 'card'
     ? dueInfo.caption
@@ -1326,7 +1404,15 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
     ? dueUrgencyTone(dueInfo.date, dueInfo.status)
     : dueUrgencyTone(upcomingDue, isPaid ? 'settled' : null)
   const showFee = feeInfo && (feeInfo.waiver > 0 || feeInfo.feeHitsThisMonth)
-  const placeholder = <span className="hidden xl:block" aria-hidden />
+
+  // Card bill box: left empty (no saved bill), 0, or a credit balance closes the month as a nil bill.
+  const typedBill = String(localAmount).trim()
+  const nilBill = type === 'card' && !isPaid &&
+    (typedBill === '' ? !(Number(amount) > 0) : (parseFloat(typedBill) || 0) <= 0)
+  // Empty cells keep columns aligned: `placeholder` for columns shown from lg,
+  // `xlPlaceholder` for the waiver column, which only exists at xl.
+  const placeholder = <span className="hidden lg:block" aria-hidden />
+  const xlPlaceholder = <span className="hidden xl:block" aria-hidden />
 
   return (
     <div className={`bg-white border rounded-xl overflow-hidden transition-all relative ${type === 'card' ? cardRowClass(dueInfo.status) : 'border-gray-200'
@@ -1334,7 +1420,7 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
       {type === 'card' && bankMeta && (
         <div className={`absolute left-0 top-0 bottom-0 w-1 ${bankMeta.barColor}`} />
       )}
-      <div className={`py-3 pl-4 pr-4 sm:pl-5 sm:pr-5 flex flex-wrap lg:flex-nowrap items-center gap-3 lg:gap-6 ${ROW_GRID}`}>
+      <div className={`py-3 pl-4 pr-4 sm:pl-5 sm:pr-5 flex flex-wrap items-center gap-3 ${ROW_GRID}`}>
         {/* 1. Drag handle (empty slot keeps columns aligned when sorting disables drag) */}
         {dragHandle || isOverlay ? (
           <button
@@ -1349,7 +1435,7 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
         ) : placeholder}
 
         {/* 2. Name + badges */}
-        <div className="flex flex-col w-[200px] shrink-0 xl:w-auto xl:min-w-0">
+        <div className="flex flex-col w-[200px] shrink-0 lg:w-auto lg:min-w-0">
           <span className="text-sm font-semibold text-gray-900 truncate" title={item.nickname}>{item.nickname}</span>
           {type === 'card' && (bankMeta || statusMeta) && (
             <div className="flex items-center gap-1.5 mt-1 flex-wrap">
@@ -1378,7 +1464,7 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
         </div>
 
         {/* 3. Due date */}
-        <Stat label="Due" className="min-w-[170px] xl:min-w-0">
+        <Stat label="Due" className="min-w-[170px] lg:min-w-0">
           {editingDueDate ? (
             <span className="inline-flex items-center gap-1.5">
               <input
@@ -1428,7 +1514,7 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
         </Stat>
 
         {/* 4. Amount (or last payment once settled) */}
-        <Stat label={showLastPaid ? 'Last paid' : 'Amount'} className="min-w-[110px] xl:min-w-0">
+        <Stat label={showLastPaid ? 'Last paid' : 'Amount'} className="min-w-[110px] lg:min-w-0">
           {showLastPaid ? (
             <>
               <span className="font-semibold text-gray-900 tabular-nums">{formatINR(item.last_paid_amount || 0)}</span>
@@ -1454,11 +1540,11 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
               </span>
             )}
           </Stat>
-        ) : placeholder}
+        ) : xlPlaceholder}
 
         {/* 6. Credit utilisation */}
         {type === 'card' && utilPct !== null ? (
-          <Stat label="Utilization" display="hidden lg:flex" className="min-w-[100px] xl:min-w-0">
+          <Stat label="Utilization" display="hidden lg:flex" className="min-w-[100px] lg:min-w-0">
             <span className="flex items-center gap-2">
               <span className="h-1.5 flex-1 rounded-full bg-slate-100 overflow-hidden min-w-[48px]">
                 <span
@@ -1475,7 +1561,7 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
 
         {/* 7. Actions (fixed-width column so optional buttons never shift other columns) */}
         {!isOverlay ? (
-          <div className="flex-1 xl:flex-none flex items-center gap-2 justify-end">
+          <div className="flex-1 lg:flex-none flex items-center gap-2 justify-end">
             {type === 'card' && !isPaid && (
               <>
                 {localAmount.toString() !== (amount || '').toString() && (
@@ -1502,7 +1588,10 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
             <PaymentActions
               paid={isPaid}
               itemName={item.nickname}
-              canMarkPaid={type !== 'card' || String(localAmount).trim() !== ''}
+              canMarkPaid={type !== 'card' || typedBill !== '' || !(Number(amount) > 0)}
+              markLabel={nilBill ? 'No bill' : 'Mark paid'}
+              markTitle={nilBill ? 'Close this month with no bill to pay' : undefined}
+              nil={type === 'card' && isNilSettled(item)}
               canUndo={Boolean(item.settle_undo)}
               onMarkPaid={async () => {
                 // Use a card bill typed on screen even if it hasn't been saved yet.
@@ -1537,12 +1626,12 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
         <div className="bg-slate-50/50 border-t border-slate-100 px-8 py-4">
           <div className="flex items-center justify-between mb-3">
             <p className="text-[9px] font-bold text-slate-400 uppercase tracking-widest">Details</p>
-            {type === 'card' && onEdit && (
+            {onEdit && (
               <button
                 onClick={onEdit}
                 className="text-[10px] font-bold text-indigo-600 hover:text-indigo-700 uppercase tracking-widest"
               >
-                Edit card
+                {EDIT_LABEL[type]}
               </button>
             )}
           </div>
@@ -1570,9 +1659,9 @@ function ItemCard({ item, type, onPaymentAction, onDelete, onUpdateBill, onUpdat
                 <p className="text-sm font-semibold text-slate-700">
                   {statementDay > 0 ? `${getOrdinal(statementDay)} of every month` : '—'}
                 </p>
-                {statementDay > 0 && item.due_date && (
+                {statementGapDays !== null && (
                   <p className="text-[10px] text-slate-400">
-                    Statement → Due: ~{Math.abs(item.due_date - statementDay)} days gap
+                    Statement → Due: ~{statementGapDays} {statementGapDays === 1 ? 'day' : 'days'} gap
                   </p>
                 )}
               </div>
@@ -1776,9 +1865,51 @@ function cardFormData(card) {
   }
 }
 
+const EDIT_LABEL = { card: 'Edit card', subscription: 'Edit subscription', expense: 'Edit expense' }
+
+const roundToPaise = (n) => Math.round(n * 100) / 100
+
+// Saved shape of a subscription / expense form, used both to save and to
+// work out which fields an edit actually changed.
+function itemFormData(item) {
+  return {
+    nickname: item.nickname || '',
+    due_date: parseInt(item.due_date, 10) || null,
+    notes: item.notes || '',
+    amount: roundToPaise(parseFloat(item.amount) || 0),
+  }
+}
+
+const isBlank = (value) => String(value ?? '').trim() === ''
+const isDayOfMonth = (value) => {
+  if (isBlank(value)) return true
+  const day = Number(value)
+  return Number.isInteger(day) && day >= 1 && day <= 31
+}
+const isNonNegativeAmount = (value) => {
+  if (isBlank(value)) return true
+  const amount = Number(value)
+  return Number.isFinite(amount) && amount >= 0
+}
+
+/** Returns a message for the first invalid field, or null when the form can be saved. */
+function validateItemForm(type, form) {
+  if (isBlank(form.nickname)) return 'Enter a nickname'
+  if (type !== 'card' && !isNonNegativeAmount(form.amount)) return 'Amount must be a number, 0 or more'
+  if (!isDayOfMonth(form.dueDate)) return 'Due date must be a day of the month, from 1 to 31'
+  if (type === 'card') {
+    if (!isDayOfMonth(form.statementDate)) return 'Statement date must be a day of the month, from 1 to 31'
+    if (!isNonNegativeAmount(form.creditLimit)) return 'Credit limit must be a number, 0 or more'
+    if (form.feeType === 'paid' && !isNonNegativeAmount(form.annualFee)) return 'Fee amount must be a number, 0 or more'
+    if (form.feeType === 'paid' && !isNonNegativeAmount(form.waiverAmount)) return 'Waiver amount must be a number, 0 or more'
+  }
+  return null
+}
+
 function AddModal({ type, editItem, onClose, onAdd }) {
   const isEdit = Boolean(editItem)
   const [saving, setSaving] = useState(false)
+  const [formError, setFormError] = useState(null)
   const [nickname, setNickname] = useState(editItem?.nickname || '')
   const [cardName, setCardName] = useState(editItem?.card_name || '')
   const [amount, setAmount] = useState(editItem?.amount ?? '')
@@ -1794,25 +1925,31 @@ function AddModal({ type, editItem, onClose, onAdd }) {
 
   const titles = {
     card: isEdit ? 'Edit Credit Card' : 'Add Credit Card',
-    subscription: 'Add Subscription',
-    expense: 'Add Expense'
+    subscription: isEdit ? 'Edit Subscription' : 'Add Subscription',
+    expense: isEdit ? 'Edit Expense' : 'Add Expense',
   }
 
   const handleSubmit = async (e) => {
     e.preventDefault()
     if (saving) return
-    if (!nickname) return alert('Nickname is required')
+    const problem = validateItemForm(type, {
+      nickname, amount, dueDate, statementDate, creditLimit, feeType, annualFee, waiverAmount,
+    })
+    setFormError(problem)
+    if (problem) return
 
-    const data = type === 'card' ? cardFormData({
-      nickname, notes, due_date: dueDate, card_name: cardName, annual_fee_type: feeType,
+    const formData = type === 'card' ? cardFormData : itemFormData
+    const data = formData({
+      nickname: nickname.trim(), notes, due_date: dueDate, amount, card_name: cardName, annual_fee_type: feeType,
       annual_fee: annualFee, fee_month: feeMonth, waiver_amount: waiverAmount,
       credit_limit: creditLimit, statement_date: statementDate, bank,
-    }) : { nickname, notes, due_date: parseInt(dueDate, 10) || null, amount: parseFloat(amount) || 0 }
+    })
 
     setSaving(true)
     try {
       if (isEdit) {
-        const initial = cardFormData(editItem)
+        // Send only what changed, so an untouched field can never overwrite a newer saved value.
+        const initial = formData(editItem)
         await onAdd(Object.fromEntries(Object.entries(data).filter(([field, value]) => !Object.is(value, initial[field]))))
       } else {
         await onAdd({ ...data, paid: false, ...(type === 'card' ? { bill_amount: 0 } : {}) })
@@ -1877,6 +2014,8 @@ function AddModal({ type, editItem, onClose, onAdd }) {
               <input
                 type="number"
                 value={amount}
+                min="0"
+                step="any"
                 onChange={e => setAmount(e.target.value)}
                 className="w-full px-4 py-2 border border-gray-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-indigo-500 text-sm"
                 placeholder="0.00"
@@ -1917,6 +2056,8 @@ function AddModal({ type, editItem, onClose, onAdd }) {
               <input
                 type="number"
                 value={creditLimit}
+                min="0"
+                step="any"
                 onChange={e => setCreditLimit(e.target.value)}
                 className="w-full px-4 py-2 border border-gray-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-indigo-500 text-sm"
                 placeholder="e.g. 200000"
@@ -1945,6 +2086,8 @@ function AddModal({ type, editItem, onClose, onAdd }) {
                     <input
                       type="number"
                       value={annualFee}
+                      min="0"
+                      step="any"
                       onChange={e => setAnnualFee(e.target.value)}
                       className="w-full px-4 py-2 border border-gray-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-indigo-500 text-sm"
                       placeholder="e.g. 999"
@@ -1968,6 +2111,8 @@ function AddModal({ type, editItem, onClose, onAdd }) {
                     <input
                       type="number"
                       value={waiverAmount}
+                      min="0"
+                      step="any"
                       onChange={e => setWaiverAmount(e.target.value)}
                       className="w-full px-4 py-2 border border-gray-200 rounded-lg focus:outline-none focus:ring-1 focus:ring-blue-500 text-sm"
                       placeholder="e.g. 100000"
@@ -1988,6 +2133,10 @@ function AddModal({ type, editItem, onClose, onAdd }) {
               rows="2"
             />
           </div>
+
+          {formError && (
+            <p role="alert" className="text-xs font-medium text-rose-600">{formError}</p>
+          )}
 
           <button
             type="submit"

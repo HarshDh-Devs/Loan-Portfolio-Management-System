@@ -4,7 +4,7 @@
 // action. They are run inside the storage layer against the freshest data, so
 // totals and history are never computed from a stale on-screen copy.
 
-import { cycleValue, getUpcomingDueCycleKey, hasOpenedBillCycle, isCardWithoutBill, monthKey, normalizeMonthKey } from './cardDue'
+import { cycleValue, getUpcomingDueCycleKey, hasOpenedBillCycle, isCardWithoutBill, isNilSettled, monthKey, normalizeMonthKey } from './cardDue'
 
 const num = (v) => Number(v) || 0
 const paise = (value) => {
@@ -65,6 +65,10 @@ export function startNextBillUpdates(item, type, today = new Date()) {
  * Marking paid stores `settle_undo` with exactly what changed, so undoing
  * restores the bill and removes the recorded payment instead of leaving a
  * phantom payment in the totals.
+ *
+ * A card bill of 0 or less (nil statement or credit balance) closes the cycle
+ * as a nil bill: nothing is paid, so totals, payment history and "last paid"
+ * stay as they were.
  */
 export function toggleSettledUpdates(item, type, billOverride) {
   const isCard = type === 'card'
@@ -98,6 +102,27 @@ export function toggleSettledUpdates(item, type, billOverride) {
     const now = new Date().toISOString()
 
     const prevCycle = billCycleFor(item)
+
+    if (bill <= 0) {
+      return {
+        paid: true,
+        payment_state_id: paymentId,
+        bill_amount: 0,
+        settled_cycle: prevCycle || getUpcomingDueCycleKey(item.due_date),
+        settle_undo: {
+          nil: true,
+          payment_id: null,
+          amount: 0,
+          prev: {
+            bill_amount: bill,
+            last_paid_amount: item.last_paid_amount ?? null,
+            last_paid_at: item.last_paid_at ?? null,
+            bill_cycle: prevCycle,
+            settled_cycle: item.settled_cycle ?? null,
+          },
+        },
+      }
+    }
 
     const updates = {
       paid: true,
@@ -183,10 +208,12 @@ export function removePaymentUpdates(card, payment) {
   const amount = Number(removed.amount)
   if (!Number.isFinite(amount) || amount <= 0) throw new Error('This payment has an invalid saved amount')
   const undo = card.settle_undo
-  if (card.paid && !undo?.payment_id && isLastPaidRecord && history.some((p, i) => i !== index && matchesPayment(p))) {
+  // A nil bill was settled without a payment, so no older payment can reopen it.
+  const settledByPayment = Boolean(card.paid) && !isNilSettled(card)
+  if (settledByPayment && !undo?.payment_id && isLastPaidRecord && history.some((p, i) => i !== index && matchesPayment(p))) {
     throw new Error('The payment that settled this bill could not be uniquely identified')
   }
-  const reopensBill = Boolean(card.paid) && (undo?.payment_id ? removed.id === undo.payment_id : isLastPaidRecord)
+  const reopensBill = settledByPayment && (undo?.payment_id ? removed.id === undo.payment_id : isLastPaidRecord)
   if (reopensBill && Number(card.bill_amount ?? 0) !== 0) {
     throw new Error('This card already has a bill amount. Review the bill before deleting its payment')
   }
